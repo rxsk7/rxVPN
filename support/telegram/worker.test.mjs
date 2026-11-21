@@ -6,10 +6,13 @@ function fixture(t, status = 200, ok = true) {
   const deliveries = [];
   const keys = [];
   const limiter = { limit: async ({ key }) => { keys.push(key); return { success: true }; } };
-  const env = { BOT_TOKEN: "test", WEBHOOK_SECRET: "secret", OWNER_CHAT_ID: "17", TOTAL: limiter, PER_SENDER: limiter };
+  const env = { BOT_TOKEN: "test", WEBHOOK_SECRET: "secret", OWNER_CHAT_ID: "17", TOTAL: limiter, PER_SENDER: limiter, avatar: new Uint8Array([255,216,255,217]), welcome: new Uint8Array([255,216,255,217]) };
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(init.redirect, "manual");
-    deliveries.push({ url, ...JSON.parse(init.body) });
+    if (init.body instanceof FormData) {
+      assert.equal(init.body.get("avatar").type,"image/jpeg");
+      deliveries.push({ url, photo: JSON.parse(init.body.get("photo")) });
+    } else deliveries.push({ url, ...JSON.parse(init.body) });
     return Response.json({ ok, result: { message_id: 123 } }, { status });
   });
   const send = (path, opts) => worker.fetch(new Request("https://example.test" + path, opts), env);
@@ -47,7 +50,9 @@ test("webhook authenticates the sender and routes private text and attachments",
   assert.equal((await dm({ chat: { id: -20, type: "group" } })).status, 204);
   assert.equal((await dm({ from: { is_bot: true } })).status, 204);
   assert.equal((await (await dm({ text: "/id" })).json()).text, "39");
-  assert.match((await (await dm({ text: "/start" })).json()).text, /разработчику/);
+  const welcome = await (await dm({ text: "/start" })).json();
+  assert.equal(welcome.method, "sendPhoto");
+  assert.match(welcome.caption, /VPN-клиент для Windows/);
   assert.equal(deliveries.length, 0);
   for (const payload of [{ text: "отзыв" }, { text: undefined, document: {} }, { text: undefined, photo: [{}] }]) {
     const ack = await (await dm(payload)).json();
@@ -80,7 +85,7 @@ test("home, downloads and feedback categories work through the visible buttons",
   await open("/profile");
   assert.equal(deliveries.length, count);
   await dm({ chat: { type:"private", id:17 }, text:"/profile" });
-  assert.deepEqual(deliveries.slice(count).map(v=>v.url.split("/").pop()),["setMyName","setMyShortDescription","setMyDescription","setMyCommands","setChatMenuButton"]);
+  assert.deepEqual(deliveries.slice(count).map(v=>v.url.split("/").pop()),["setMyName","setMyShortDescription","setMyDescription","setMyCommands","setChatMenuButton","setMyProfilePhoto"]);
 });
 
 test("responds accurately when Telegram rejects a delivery or the owner is missing", async t => {

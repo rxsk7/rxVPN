@@ -24,10 +24,11 @@ async function readText(request, max) {
 }
 
 async function telegram(env, method, params) {
+  const upload = params instanceof FormData;
   const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
+    headers: upload ? undefined : { "Content-Type": "application/json" },
+    body: upload ? params : JSON.stringify(params),
     redirect: "manual",
     signal: AbortSignal.timeout(10000)
   });
@@ -49,7 +50,8 @@ const BUG = "🐞 Сообщить об ошибке";
 const IDEA = "💡 Предложить улучшение";
 const BACK = "‹ Главное меню";
 const RELEASES = "https://github.com/rxsk7/rxVPN/releases/latest";
-const INTRO = "Здесь можно скачать rxvpn для Windows и написать разработчику. Выбери действие в меню.";
+const INTRO = "rxvpn — VPN-клиент для Windows. Добавь свой сервер или подписку и выбери, какие сайты и программы будут подключаться через VPN.\n\nЗдесь можно скачать приложение, сообщить об ошибке или предложить улучшение.";
+const COVER = "https://rxvpn-feedback.rxmv-vpn.workers.dev/welcome.jpg";
 const BUG_PROMPT = "Что произошло? Напиши версию rxvpn, что ты делал и что увидел. Можно приложить скриншот.";
 const IDEA_PROMPT = "Что бы ты хотел изменить в rxvpn? Расскажи, в какой ситуации тебе пригодится эта функция.";
 const COMMANDS = [
@@ -63,9 +65,13 @@ const TYPES = keyboard([[BUG], [IDEA], [BACK]]);
 export async function applyProfile(env) {
   await telegram(env, "setMyName", { name: "rxvpn · Помощь и отзывы" });
   await telegram(env, "setMyShortDescription", { short_description: "Скачать rxvpn для Windows, сообщить об ошибке или предложить улучшение." });
-  await telegram(env, "setMyDescription", { description: "Клиент rxvpn для Windows и прямая связь с разработчиком. Нажми «Старт», чтобы скачать последнюю опубликованную версию, сообщить об ошибке или предложить идею. Для ответа оставь свой @username в сообщении." });
+  await telegram(env, "setMyDescription", { description: INTRO + "\n\nНажми «Старт», чтобы открыть меню." });
   await telegram(env, "setMyCommands", { commands: COMMANDS });
   await telegram(env, "setChatMenuButton", { menu_button: { type: "commands" } });
+  const photo = new FormData();
+  photo.set("photo", JSON.stringify({ type: "static", photo: "attach://avatar" }));
+  photo.set("avatar", new Blob([env.avatar], { type: "image/jpeg" }), "rxvpn.jpg");
+  await telegram(env, "setMyProfilePhoto", photo);
 }
 
 function reply(chat, text, markup) {
@@ -87,7 +93,10 @@ async function fromTelegram(request, env) {
   const chat = m.chat.id;
   const action = m.text?.startsWith("/") ? m.text.split(/\s/, 1)[0].replace(/@rxvpn666_bot$/i, "") : m.text;
   if (action === "/id") return reply(chat, String(chat));
-  if (action === "/start" || action === BACK) return reply(chat, INTRO, HOME);
+  if (action === "/start") {
+    return Response.json({ method: "sendPhoto", chat_id: chat, photo: COVER, caption: INTRO, reply_markup: HOME });
+  }
+  if (action === BACK) return reply(chat, INTRO, HOME);
   if (action === "/download" || action === DOWNLOAD) {
     return reply(chat, "Открой выпуск на GitHub и выбери portable ZIP в разделе Assets.", {
       inline_keyboard: [[{ text: "Скачать с GitHub", url: RELEASES }]]
@@ -152,6 +161,11 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     try {
+      if (path === "/welcome.jpg" && (request.method === "GET" || request.method === "HEAD")) {
+        return new Response(request.method === "HEAD" ? null : env.welcome, {
+          headers: { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=3600" }
+        });
+      }
       if (path !== "/feedback" && path !== "/telegram") throw new HttpError(404);
       if (request.method !== "POST") throw new HttpError(405);
       if (!env.BOT_TOKEN) throw new HttpError(503);
