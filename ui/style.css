@@ -617,7 +617,10 @@ dialog::backdrop { background: rgba(0, 0, 0, .32); backdrop-filter: blur(2px); }
   background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--accent); vertical-align: 1px; }
 .whatsnew { background: var(--card); border-radius: var(--radius); padding: 10px 14px 4px; margin-bottom: 22px;
   border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); }
-.wn-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
+.whatsnew h3 { margin: 1rem 0 .25rem; }
+#dlg-report textarea { width: 100%; box-sizing: border-box; font-family: inherit; }
+#report-details summary { cursor: pointer; }
+#feedback-status:empty { display: none; }
 .wn-row { display: flex; width: 100%; justify-content: space-between; align-items: center; background: transparent; padding: 10px 0;
   border-top: 1px solid var(--line); border-radius: 0; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .wn-row:first-of-type { border-top: 0; }

@@ -34,8 +34,13 @@ fn info() -> UpdateInfo {
         configured: update::REPO.is_some() && update::PUBKEY_HEX.is_some(),
         current: env!("CARGO_PKG_VERSION").into(),
         version: m.as_ref().map(|m| m.version.clone()),
-        notes: m.map(|m| m.notes.chars().take(500).collect()),
+        notes: m.map(|m| m.notes),
     }
+}
+
+#[tauri::command]
+pub(crate) fn update_status() -> UpdateInfo {
+    info()
 }
 
 async fn check_now(st: &AppState) -> Res<UpdateInfo> {

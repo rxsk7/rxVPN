@@ -179,6 +179,21 @@ async fn doh_checks_certificate() {
 }
 
 #[tokio::test]
+async fn failed_second_listener_releases_first() {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first = free.local_addr().unwrap();
+    drop(free);
+    let result = doh::start(Config {
+        upstream: Upstream { url: "https://doh.test/".into(), host: "doh.test".into(), pins: vec![] },
+        listen: vec![first, first],
+        extra_root_pem: None,
+    }).await;
+    assert!(result.is_err());
+    let _tcp = TcpListener::bind(first).await.unwrap();
+    let _udp = UdpSocket::bind(first).await.unwrap();
+}
+
+#[tokio::test]
 async fn doh_listens_only_on_loopback() {
     let e = doh::start(Config {
         upstream: Upstream { url: "https://doh.test/".into(), host: "doh.test".into(), pins: vec![] },

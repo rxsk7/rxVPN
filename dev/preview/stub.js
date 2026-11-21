@@ -58,7 +58,9 @@
     download_core: () => new Promise((r) => setTimeout(() => { view.core_installed = true; r(view); }, 2000)),
     test_all: () => new Promise((r) => setTimeout(() => r(view.servers.map((s, i) => ({ id: s.id, ms: q.get("wiz") === "dead" ? null : 48 + i * 30 }))), 2000)),
     select_server: ({ id }) => { view.selected = id; view.active_name = view.servers.find((s) => s.id === id)?.name; return view; },
-    update_check: () => ({ configured: true, current: "0.12.0", version: null, notes: null }),
+    feedback_options: () => ({ chat: false, form: false }),
+    update_status: () => ({ configured: true, current: "0.21.0", version: null, notes: null }),
+    update_check: () => ({ configured: true, current: "0.21.0", version: null, notes: null }),
   };
   window.__TAURI__ = {
     core: {

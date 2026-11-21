@@ -132,9 +132,9 @@ const ROUTE_HINT = {
 };
 
 // ---------- вкладки ----------
-const PAGES = ["home", "servers", "routes", "bypass", "more"];
+const PAGES = ["home", "servers", "routes", "bypass", "updates", "more"];
 let page = "home";
-function showPage(p) {
+function showPage(p, readUpdate = true) {
   if (!PAGES.includes(p)) p = "home";
   page = p;
   document.querySelectorAll(".page").forEach((x) => x.classList.toggle("active", x.dataset.page === p));
@@ -144,6 +144,7 @@ function showPage(p) {
     const lg = $("log");
     lg.scrollTop = 0; // новые строки — сверху
   }
+  if (p === "updates" && readUpdate) invoke("update_status").then(showUpd).catch(() => {});
   store("page", p);
 }
 document.querySelectorAll("#tabs button").forEach((b) => (b.onclick = () => showPage(b.dataset.page)));
@@ -243,7 +244,6 @@ function render() {
   $("chk-ads").checked = !!V.settings.block_ads;
   const nWarp = V.servers.filter((x) => isWarp(x.id)).length;
   setMeta("warp-meta", nWarp ? t("серверов: {nWarp}", { nWarp }) : t("нет"), nWarp > 0);
-  $("whatsnew").classList.toggle("hidden", load("wn-0.15") === "1");
   const torNames = { off: t("выключен"), onion: t("только .onion"), sites: t("сайты из списка"), all: t("всё через Tor") };
   const tm = V.settings.tor_mode || "off";
   setMeta("tor-meta", tm === "off" ? t("выключен") : V.tor ? `${torNames[tm]} · ${V.tor[0] ? t("готов") : t("подключается")}` : torNames[tm], tm !== "off");
@@ -334,10 +334,11 @@ function renderHero() {
   } else if (V.paused) {
     sub = V.pause_until ? t("VPN включится сам в {time} — или нажми на гору", { time: hhmm(V.pause_until) })
       : t("VPN выключен, пока не нажмёшь на гору");
+    if (V.pause_zapret) sub += t(" · zapret работает");
   } else sub = V.servers.length || V.settings.zapret ? t("Нажми кнопку, чтобы подключиться") : "";
   $("hero-sub").textContent = sub;
   $("btn-kill-release").classList.toggle("hidden", !(V.kill_on && !V.connected && !busy));
-  $("pause-row").classList.toggle("hidden", !(on && !V.zapret_testing));
+  $("pause-row").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));
 }
 // Часы:минуты по местному времени из unix-времени.
 function hhmm(unix) {
@@ -364,7 +365,7 @@ const HELP = {
   },
   site: () => openDiag(""),
   bank: async () => {
-    if (!isOn()) return toast(t("VPN и так выключен — банк должен открыться. Не открывается — проверь сайт: «Не открывается сайт»"));
+    if (!V.connected) return toast(t("VPN и так выключен — банк должен открыться. Не открывается — проверь сайт: «Не открывается сайт»"));
     const v = await call("pause_vpn", { minutes: 15 }).catch(() => null);
     if (!v) return;
     V = v;
@@ -1824,7 +1825,6 @@ $("btn-tweak-reset").onclick = async () => {
 };
 
 // ---------- что нового ----------
-$("btn-wn-hide").onclick = () => { store("wn-0.15", "1"); render(); };
 for (const b of document.querySelectorAll(".wn-row")) {
   b.onclick = () => {
     const [page, btn] = b.dataset.go.split(":");
@@ -2207,16 +2207,47 @@ $("btn-notify-test").onclick = () => call("test_notification");
 $("btn-config-close").onclick = () => $("dlg-config").close();
 
 // ---------- Сообщить о проблеме ----------
+let feedbackOptions = { chat: false, form: false };
+let feedbackSending = false;
+function feedbackButtons() {
+  $("btn-feedback-send").disabled = feedbackSending || !feedbackOptions.form || !$("feedback-text").value.trim();
+  $("btn-feedback-chat").disabled = !feedbackOptions.chat;
+}
 async function openReport(error) {
   const pre = $("report-text");
   pre.textContent = t("Собираю…");
-  $("btn-report-copy").disabled = $("btn-report-save").disabled = $("btn-report-gh").disabled = true;
+  $("report-details").open = !!error;
+  $("btn-report-copy").disabled = $("btn-report-save").disabled = true;
   if (!$("dlg-report").open) $("dlg-report").showModal();
+  if (!feedbackSending) {
+    $("feedback-status").textContent = "";
+    try {
+      feedbackOptions = await call("feedback_options");
+      if (!feedbackOptions.form) $("feedback-status").textContent = t("Отправка из клиента пока не настроена.");
+      if (!feedbackOptions.chat) $("feedback-status").textContent += " " + t("Чат с ботом пока не подключён.");
+    } catch {} finally { feedbackButtons(); }
+  }
   try {
     pre.textContent = await call("problem_report", { error: error || null });
-    $("btn-report-copy").disabled = $("btn-report-save").disabled = $("btn-report-gh").disabled = false;
+    $("btn-report-copy").disabled = $("btn-report-save").disabled = false;
   } catch (e) { pre.textContent = t("Отчёт не собрался: ") + e; }
 }
+$("feedback-text").oninput = feedbackButtons;
+$("btn-feedback-chat").onclick = () => call("feedback_open_chat").catch(() => {});
+$("btn-feedback-send").onclick = async () => {
+  if ($("btn-feedback-send").disabled) return;
+  const field = $("feedback-text"), status = $("feedback-status");
+  feedbackSending = true;
+  field.readOnly = true;
+  feedbackButtons();
+  status.textContent = t("Отправляю…");
+  try {
+    await invoke("feedback_send", { message: field.value.trim() });
+    field.value = "";
+    status.textContent = t("Сообщение доставлено разработчику.");
+  } catch (e) { status.textContent = String(e); }
+  finally { feedbackSending = false; field.readOnly = false; feedbackButtons(); }
+};
 $("btn-report").onclick = () => openReport(null);
 $("toast-report").onclick = () => {
   $("toast").classList.remove("show");
@@ -2225,13 +2256,10 @@ $("toast-report").onclick = () => {
   openReport(lastError);
 };
 $("btn-report-copy").onclick = async () => {
-  try { await call("problem_report_copy"); toast(t("Отчёт скопирован — вставь в чат или issue")); } catch {}
+  try { await call("problem_report_copy"); toast(t("Отчёт скопирован")); } catch {}
 };
 $("btn-report-save").onclick = async () => {
   try { if (await call("problem_report_save")) toast(t("Отчёт сохранён")); } catch {}
-};
-$("btn-report-gh").onclick = async () => {
-  try { await call("problem_report_github"); toast(t("Отчёт скопирован — в открывшейся форме на GitHub вставь его (Ctrl+V)")); } catch {}
 };
 $("btn-report-close").onclick = () => $("dlg-report").close();
 
@@ -2296,6 +2324,8 @@ listen("need-admin", async () => {
   openAdmin(V.settings.zapret ? "zapret" : V.settings.zapret_hybrid ? "hybrid" : "tun");
 });
 listen("error-toast", (e) => toast(e.payload, true));
+// Мини-окно: «Без VPN» без стратегии — подбор здесь, как кнопкой на главной.
+listen("open-zapret", () => { showPage("home"); if (curMode() === "zapret") openZapret(); else document.querySelector('#seg-mode button[data-mode="zapret"]').click(); });
 listen("core-exit", async (e) => {
   toast(e.payload, true);
   await refresh();
@@ -2983,20 +3013,9 @@ function renderShield() {
   }
 }
 $("btn-upd-home").onclick = () => $("btn-upd-apply").onclick();
-// «Обновления» на главной: проверить прямо сейчас, не дожидаясь фоновой проверки.
-$("ht-upd").onclick = async () => {
-  const b = $("ht-upd");
-  if (b.disabled) return;
-  b.disabled = true;
-  try {
-    const u = await call("update_check");
-    showUpd(u);
-    if (u.version) { await refresh(); toast(t("Есть rxvpn {version} — жми плашку «обновить» вверху", { version: u.version })); }
-    else if (!u.configured) toast(t("В этой сборке обновления не настроены"));
-    else toast(t("У тебя последняя версия — {current}", { current: u.current }));
-  } catch { /* причину уже показал call() */ }
-  finally { b.disabled = false; }
-};
+$("ht-upd").onclick = () => { showPage("updates", false); $("btn-wn-check").click(); };
+$("btn-wn-check").onclick = () => $("btn-upd-check").click();
+$("btn-wn-apply").onclick = () => $("btn-upd-apply").click();
 
 // ---------- всё ли в порядке ----------
 function renderHealth() {
@@ -3028,29 +3047,39 @@ $("health-btn").onclick = () => {
 
 // ---------- обновления ----------
 function showUpd(u) {
-  if (!u.configured) {
-    $("upd-state").textContent = t("{current} · обновления в этой сборке не настроены", { current: u.current });
-    $("btn-upd-check").disabled = true;
-    return;
-  }
-  $("upd-state").textContent = u.version ? t("{current} → есть {version}", { current: u.current, version: u.version }) : t("{current} · последняя", { current: u.current });
+  const status = !u.configured ? t("{current} · обновления в этой сборке не настроены", { current: u.current })
+    : u.version ? t("{current} → есть {version}", { current: u.current, version: u.version })
+    : u.checked ? t("{current} · последняя", { current: u.current }) : t("Установлена версия {current}", { current: u.current });
+  $("upd-state").textContent = $("wn-check-state").textContent = status;
+  $("btn-upd-check").disabled = $("btn-wn-check").disabled = !u.configured;
   $("btn-upd-apply").classList.toggle("hidden", !u.version);
-  if (u.notes) $("upd-hint").textContent = t("Что нового: ") + u.notes;
+  $("btn-wn-apply").classList.toggle("hidden", !u.version);
+  $("wn-available").textContent = u.notes || "";
+  $("wn-available").classList.toggle("hidden", !u.notes);
+  $("upd-notes").textContent = u.notes || "";
+  $("upd-notes").classList.toggle("hidden", !u.notes);
 }
 $("btn-upd-check").onclick = async () => {
-  $("upd-state").textContent = t("Проверяю…");
-  try { showUpd(await call("update_check")); } catch (e) { $("upd-state").textContent = t("Не проверилось: ") + String(e); }
+  $("btn-upd-check").disabled = $("btn-wn-check").disabled = true;
+  $("upd-state").textContent = $("wn-check-state").textContent = t("Проверяю…");
+  try {
+    showUpd({ ...await call("update_check"), checked: true });
+    await refresh();
+  } catch (e) {
+    $("upd-state").textContent = $("wn-check-state").textContent = t("Не проверилось: ") + String(e);
+    $("btn-upd-check").disabled = $("btn-wn-check").disabled = false;
+  }
 };
 $("btn-upd-apply").onclick = async () => {
   if (!confirm(t("Скачать и поставить новую версию? rxvpn перезапустится сам."))) return;
-  $("upd-state").textContent = t("Качаю и проверяю…");
+  $("upd-state").textContent = $("wn-check-state").textContent = t("Качаю и проверяю…");
   $("upd-home-meta").textContent = t("Качаю и проверяю…");
   try { await call("update_apply"); } catch (e) {
-    $("upd-state").textContent = t("Не обновилось: ") + String(e);
+    $("upd-state").textContent = $("wn-check-state").textContent = t("Не обновилось: ") + String(e);
     $("upd-home-meta").textContent = t("Не обновилось: ") + String(e);
   }
 };
-$("btn-settings").addEventListener("click", () => { call("update_check").then(showUpd).catch(() => {}); });
+$("btn-settings").addEventListener("click", () => { call("update_check").then(u => showUpd({ ...u, checked: true })).catch(() => {}); });
 
 // ---------- трафик по программам (Ещё → «Трафик по программам») ----------
 // Подсчёт идёт, пока окно открыто: закрыли — сессия ETW останавливается (app_traffic_stop).

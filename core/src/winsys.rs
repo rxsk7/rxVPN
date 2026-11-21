@@ -251,6 +251,20 @@ pub fn open_tg_link(url: &str) -> Result<(), String> {
     open_unelevated(url, || trs!("Проводник Windows не запущен — ссылку не открываю (она открылась бы с правами администратора). Ссылка скопирована: вставь её в Telegram").into())
 }
 
+pub fn valid_feedback_bot(name: &str) -> bool {
+    (5..=32).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphabetic()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && name.to_ascii_lowercase().ends_with("bot")
+}
+
+pub fn open_feedback_bot(name: &str) -> Result<(), String> {
+    if !valid_feedback_bot(name) {
+        return Err(trs!("не та ссылка").into());
+    }
+    open_unelevated(&format!("https://t.me/{name}"), || trs!("Проводник Windows не запущен — ссылку не открываю (она открылась бы с правами администратора)").into())
+}
+
 /// Страница «новая проблема» на GitHub (кнопка в окне отчёта). Только github.com/…/issues/new
 /// и только безопасные символы: всё остальное в ссылке — уже %-закодировано.
 pub fn open_issue_link(url: &str) -> Result<(), String> {
@@ -329,6 +343,17 @@ pub fn windows_exe(name: &str) -> Option<std::path::PathBuf> {
 #[cfg(windows)]
 pub fn program_files() -> Option<std::path::PathBuf> {
     known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
+}
+
+pub fn common_program_files() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFilesCommon)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Папка Windows (C:\Windows) — тоже от самой Windows, не из %SystemRoot%.

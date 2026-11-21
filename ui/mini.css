@@ -26,3 +26,10 @@ body.mini {
 .m-speed.idle { opacity: .35; }
 
 #m-pause { margin: 4px auto 0; display: block; }
+
+/* Режим и Telegram — компактнее, чем на главной */
+.mini .m-mode button { padding: 7px 2px; font-size: 12px; white-space: nowrap; }
+.mini .m-tg { padding: 9px 12px; gap: 10px; background: var(--card-2); box-shadow: none; border-radius: 12px; }
+.mini .m-tg .cr-text { flex: 1; min-width: 0; }
+.mini .m-tg .tg-title { font-size: 13px; }
+.mini .m-tg .nav-meta { font-size: 11.5px; }

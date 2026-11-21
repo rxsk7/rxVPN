@@ -35,6 +35,24 @@
     <span class="chev">›</span>
   </button>
 
+  <!-- Режим — как на главной большого окна -->
+  <div class="seg seg-mode3 m-mode" id="m-mode">
+    <button data-mode="proxy" title="Через VPN — браузер, Telegram и программы, которые слушаются системного прокси">Браузер</button>
+    <button data-mode="tun" title="Все программы и игры проходят через rxvpn (нужны права администратора)">Все программы</button>
+    <button data-mode="zapret" title="VPN выключен: YouTube и Discord напрямую, мимо «замедлялки» провайдера (zapret)">Без VPN</button>
+  </div>
+
+  <!-- Telegram без VPN — та же галочка, что на главной -->
+  <div class="tg-home m-tg" id="m-tg">
+    <svg class="tg-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M21 4 3 11l6 2.5L19 7l-8 8 .5 5 3-3.5L19 20z"/></svg>
+    <span class="cr-text">
+      <span class="tg-title">Telegram без VPN</span>
+      <span class="nav-meta" id="m-tg-meta">выключено</span>
+    </span>
+    <button type="button" class="ghost small hidden" id="m-tg-open" title="Открыть Telegram Desktop и подключить прокси">Подключить</button>
+    <input type="checkbox" id="m-tg-chk" aria-label="Telegram без VPN" title="Telegram Desktop — через веб-вход, без VPN" />
+  </div>
+
   <div class="m-speed" id="m-speed">
     <span><span class="arrow down">↓</span> <span id="m-down">0 Б/с</span></span>
     <span><span class="arrow up">↑</span> <span id="m-up">0 Б/с</span></span>

@@ -5494,11 +5494,12 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rxvpn"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "arboard",
  "dirs 6.0.0",
  "futures-util",
+ "reqwest 0.12.28",
  "rxvpn-core",
  "serde",
  "serde_json",
@@ -5514,7 +5515,7 @@ dependencies = [
 
 [[package]]
 name = "rxvpn-core"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "aes 0.8.4",
  "arti-client",
@@ -5552,7 +5553,7 @@ dependencies = [
 
 [[package]]
 name = "rxvpn-i18n-macros"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "serde_json",
 ]

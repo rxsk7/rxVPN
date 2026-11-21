@@ -2,7 +2,8 @@
 //! Госуслуг и магазинов, которые не пускают с VPN. По таймеру rxvpn подключается сам,
 //! так что человек не забудет включить VPN обратно.
 //!
-//! Пауза — это обычное «Отключить» (вместе с kill switch и zapret) плюс таймер.
+//! Пауза — это «Отключить» VPN (вместе с kill switch) плюс таймер. Zapret гибрида
+//! («YouTube и Discord мимо VPN») остаётся: без VPN он нужен ещё больше.
 //! Любое подключение (гора, трей, автозапуск) паузу снимает: см. `clear` в connect_any.
 
 use rxvpn_core::{tr, trs};
@@ -35,11 +36,12 @@ pub(crate) fn minutes_left(p: &Pause) -> Option<i64> {
 }
 
 /// Строка состояния для трея.
-pub(crate) fn tray_status(p: &Pause) -> String {
-    match minutes_left(p) {
+pub(crate) fn tray_status(p: &Pause, zapret: bool) -> String {
+    let s = match minutes_left(p) {
         Some(m) => tr!("⏸ Пауза: VPN включится через {m} мин"),
         None => trs!("⏸ Пауза: VPN выключен до включения вручную").to_string(),
-    }
+    };
+    if zapret { tr!("{s} · zapret работает") } else { s }
 }
 
 /// Подпись пункта меню паузы.
@@ -57,10 +59,16 @@ pub(crate) fn start(app: &AppHandle, minutes: u32) -> Res<()> {
     if !CHOICES.contains(&minutes) {
         return Err(trs!("такой паузы нет").into());
     }
-    if !running(&st) {
+    let (zmode, hybrid) = {
+        let s = st.store.lock().unwrap();
+        (s.settings.zapret, s.settings.zapret_hybrid)
+    };
+    if !is_connected(&st) || zmode {
         return Err(trs!("VPN и так выключен — ставить на паузу нечего").into());
     }
-    stop_everything(app, &st, trs!("пауза"));
+    // Гибрид: VPN выключаем, zapret для YouTube и Discord — нет.
+    let keep_zapret = hybrid && zapret_running(&st);
+    stop_vpn(app, &st, trs!("пауза"), keep_zapret);
     let gen = st.pause_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let until = (minutes > 0).then(|| now() + i64::from(minutes) * 60);
     *st.pause.lock().unwrap() = Some(Pause { until, gen });
@@ -71,6 +79,9 @@ pub(crate) fn start(app: &AppHandle, minutes: u32) -> Res<()> {
             m => tr!("пауза на {m} мин: потом VPN включится сам"),
         },
     );
+    if keep_zapret {
+        log(app, trs!("пауза: zapret для YouTube и Discord работает дальше"));
+    }
     if let Some(t) = until {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -94,7 +105,7 @@ pub(crate) fn start(app: &AppHandle, minutes: u32) -> Res<()> {
                 }
                 *p = None;
             }
-            if running(&st) {
+            if is_connected(&st) {
                 return changed(&app); // человек уже подключился сам
             }
             notify(&app, trs!("Пауза закончилась"), trs!("rxvpn снова подключается"));

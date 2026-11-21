@@ -45,6 +45,10 @@ mod imp {
         k.get_value::<String, _>("ProxyServer").ok()
     }
 
+    #[cfg(test)]
+    fn refresh() {} // Настройки тестового реестра не должны попасть в текущий сеанс Windows.
+
+    #[cfg(not(test))]
     fn refresh() {
         use windows_sys::Win32::Networking::WinInet::{
             InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,

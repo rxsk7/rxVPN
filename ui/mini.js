@@ -65,12 +65,64 @@ function render() {
   if (busy) sub = t("Подождите немного");
   else if (V.connected || V.zapret_active) sub = (ping ? t("{ms} мс", { ms: ping }) + " · " : "") + clock(Date.now() - connSince);
   else if (V.kill_on) sub = t("Kill switch: интернет закрыт, пока VPN не вернётся");
-  else if (V.paused) sub = V.pause_until ? t("VPN включится сам в {time}", { time: hhmm(V.pause_until) }) : t("VPN выключен, пока не нажмёшь на гору");
+  else if (V.paused) {
+    sub = V.pause_until ? t("VPN включится сам в {time}", { time: hhmm(V.pause_until) }) : t("VPN выключен, пока не нажмёшь на гору");
+    if (V.pause_zapret) sub += t(" · zapret работает");
+  }
   else sub = V.servers.length || V.settings.zapret ? t("Нажми на гору, чтобы подключиться") : t("Добавь сервер в большом окне");
   $("m-sub").textContent = sub;
   $("m-speed").classList.toggle("idle", !V.connected);
-  $("m-pause").classList.toggle("hidden", !on);
+  $("m-pause").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));
+
+  const mode = V.settings.zapret ? "zapret" : V.settings.tun ? "tun" : "proxy";
+  for (const b of document.querySelectorAll("#m-mode button")) {
+    b.classList.toggle("active", b.dataset.mode === (modeWant || mode));
+    b.disabled = busy;
+  }
+  if (modeWant === mode) modeWant = null;
+
+  const tg = V.tg || {};
+  $("m-tg-chk").checked = !!V.settings.tg_proxy;
+  $("m-tg").classList.toggle("on", !!tg.running);
+  $("m-tg-open").classList.toggle("hidden", !tg.running);
+  const tm = $("m-tg-meta");
+  tm.textContent = tg.running ? (tg.total ? t("работает · соединений {active}", { active: tg.active }) : t("включено · нажми «Подключить»"))
+    : V.settings.tg_proxy ? t("включено, но не запустилось — см. лог")
+    : t("выключено");
+  tm.classList.toggle("on", !!tg.running && tg.total > 0);
 }
+
+// Режим: тем же путём, что меню трея (Rust сам сохранит и переподключит; нужны права — спросит большое окно).
+let modeWant = null; // нажатый режим — подсвечен сразу, пока Rust переключает
+for (const b of document.querySelectorAll("#m-mode button")) {
+  b.onclick = async () => {
+    if (busy || !V || b.classList.contains("active")) return;
+    modeWant = b.dataset.mode;
+    render();
+    try { await invoke("mini_mode", { mode: b.dataset.mode }); }
+    catch { modeWant = null; await refresh(); }
+    setTimeout(() => { if (modeWant) { modeWant = null; refresh(); } }, 8000); // не дождались — показать как есть
+  };
+}
+
+// Telegram без VPN: как на главной — в первый раз сам открываем Telegram с «Подключить прокси».
+let linked = false;
+try { linked = localStorage.getItem("rxvpn.tg-linked") === "1"; } catch {}
+async function tgOpen() {
+  try {
+    await invoke("tg_open");
+    linked = true;
+    try { localStorage.setItem("rxvpn.tg-linked", "1"); } catch {}
+  } catch { invoke("show_main_window"); } // ссылку и подсказку покажет большое окно
+}
+$("m-tg-chk").onchange = async (e) => {
+  const on = e.target.checked;
+  try { V = await invoke("tg_set", { on, cf: !!V.settings.tg_cf }); }
+  catch { await refresh(); return invoke("show_main_window"); }
+  render();
+  if (on && V.tg && V.tg.running && !linked) await tgOpen();
+};
+$("m-tg-open").onclick = () => tgOpen();
 function hhmm(unix) {
   const d = new Date(unix * 1000), p = (x) => String(x).padStart(2, "0");
   return `${p(d.getHours())}:${p(d.getMinutes())}`;
@@ -88,6 +140,7 @@ async function refresh() {
 
 $("btn-connect").onclick = async () => {
   if (busy || !V) return;
+  if (!isOn() && V.settings.zapret && !V.settings.zapret_strategy) return invoke("mini_mode", { mode: "zapret" });
   if (!isOn() && !V.servers.length && !V.settings.zapret) return invoke("show_main_window");
   connecting = !isOn();
   busy = true;
@@ -109,4 +162,6 @@ listen("stats", (e) => {
 // Окно показали снова — свежее состояние (пока было скрыто, подключение могли поменять из трея).
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (V && connSince && !document.hidden) render(); }, 1000);
-refresh();
+refresh().then(() => {
+  if (V) invoke("smoke_ready", { keys: Object.keys(V).length, welcome: false }).catch(() => {});
+});

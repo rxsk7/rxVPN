@@ -5,6 +5,7 @@ mod dohui;
 mod notify;
 mod pauseui;
 mod reportui;
+mod feedback;
 mod updui;
 mod vpsui;
 mod warpui;
@@ -375,6 +376,8 @@ struct View {
     update: Option<updui::UpdateBrief>,
     /// Пауза: идёт ли и до какого unix-времени (None внутри — до включения вручную).
     paused: bool,
+    /// Пауза, а zapret гибрида работает дальше (YouTube и Discord без VPN — через него).
+    pause_zapret: bool,
     pause_until: Option<i64>,
 }
 
@@ -633,7 +636,8 @@ fn view(st: &AppState) -> View {
         data_dir: st.paths.data.display().to_string(),
         portable: st.paths.portable,
         admin_ok: cfg!(windows),
-        zapret_active: zapret_name.is_some() && !(connected && hybrid),
+        zapret_active: zapret_name.is_some() && !(connected && hybrid) && paused.is_none(),
+        pause_zapret: paused.is_some() && zapret_name.is_some(),
         hybrid_active: connected && zapret_name.is_some() && hybrid,
         zapret_name,
         zapret_testing: st.ztesting.load(Ordering::SeqCst),
@@ -1819,9 +1823,10 @@ fn zapret_running(st: &AppState) -> bool {
     zapret_running_name(st).is_some()
 }
 
-/// Подключено хоть что-то: VPN или zapret.
+/// Подключено хоть что-то: VPN или zapret. Zapret, оставленный на паузе (гибрид), не в счёт:
+/// для кнопок и трея это «пауза», а не «подключено».
 fn running(st: &AppState) -> bool {
-    is_connected(st) || zapret_running(st)
+    is_connected(st) || (zapret_running(st) && pauseui::current(st).is_none())
 }
 
 fn stop_zapret(st: &AppState) {
@@ -3099,6 +3104,8 @@ async fn auto_repick(app: &AppHandle, my: u64) {
 
 /// Когда мини-окно спряталось от потери фокуса (мс с начала эпохи).
 static MINI_HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
+/// После Windows double-click приходит ещё одно отпускание левой кнопки.
+static SKIP_TRAY_RELEASE: AtomicBool = AtomicBool::new(false);
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -3107,7 +3114,7 @@ fn now_ms() -> u64 {
 /// Создаётся при первом клике и дальше только прячется/показывается.
 fn toggle_mini(app: &AppHandle, at: tauri::PhysicalPosition<f64>) {
     const W: f64 = 300.0;
-    const H: f64 = 380.0;
+    const H: f64 = 480.0;
     if let Some(w) = app.get_webview_window("mini") {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
@@ -3175,6 +3182,26 @@ fn show_main_window(app: AppHandle) {
     show_main(&app);
 }
 
+/// Мини-окно → режим «Браузер / Все программы / Без VPN» — тем же путём, что меню трея
+/// (сохранить, переподключиться; нужны права — большое окно спросит само).
+#[tauri::command]
+fn mini_mode(app: AppHandle, st: State<'_, AppState>, mode: String) -> Res<()> {
+    let id = match mode.as_str() {
+        "proxy" => "mode:proxy",
+        "tun" => "mode:tun",
+        "zapret" => "mode:zapret",
+        _ => return Err(trs!("неизвестный режим").into()),
+    };
+    // «Без VPN» без подобранной стратегии не заработает — подбор живёт в большом окне.
+    if id == "mode:zapret" && st.store.lock().unwrap().settings.zapret_strategy.trim().is_empty() {
+        show_main_window(app.clone());
+        let _ = app.emit("open-zapret", ());
+        return Ok(());
+    }
+    on_tray_menu(&app, id);
+    Ok(())
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -3191,17 +3218,24 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, ev| on_tray_menu(app, ev.id().as_ref()))
-        .on_tray_icon_event(|tray, ev| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, ev| match ev {
+            // Левый клик — мини-окно (кнопка и состояние); правый — меню, как раньше.
+            // Отпускание второго клика двойного — не трогаем: окно уже открыто им.
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 position,
                 ..
-            } = ev
-            {
-                // Левый клик — мини-окно (кнопка и состояние); правый — меню, как раньше.
-                toggle_mini(tray.app_handle(), position);
+            } if !SKIP_TRAY_RELEASE.swap(false, Ordering::SeqCst) => toggle_mini(tray.app_handle(), position),
+            TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Down, .. } => {
+                SKIP_TRAY_RELEASE.store(false, Ordering::SeqCst);
             }
+            // Двойной левый — большое окно rxvpn (мини, открытое первым кликом, прячем).
+            TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+                SKIP_TRAY_RELEASE.store(true, Ordering::SeqCst);
+                show_main_window(tray.app_handle().clone());
+            }
+            _ => {}
         })
         .build(app)?;
     Ok(())
@@ -3238,7 +3272,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let zname = zapret_running_name(&st);
     let pause = pauseui::current(&st);
     let status = match (connected, active_node(&st)) {
-        _ if pause.is_some() && !connected && zname.is_none() => pauseui::tray_status(pause.as_ref().unwrap()),
+        _ if pause.is_some() && !connected => pauseui::tray_status(pause.as_ref().unwrap(), zname.is_some()),
         _ if zname.is_some() && !connected => tr!("● Zapret без VPN: {}", menu_text(zname.as_deref().unwrap_or(""))),
         (true, Some((_, n))) if auto => tr!("● Подключено: Авто → {}", menu_text(&n)),
         (true, Some((_, n))) => tr!("● Подключено: {}", menu_text(&n)),
@@ -3247,12 +3281,13 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     };
     let status = MenuItem::with_id(app, "status", status, false, None::<&str>)?;
     // Идёт подбор zapret — «Отключить» останавливает и его.
-    let on = connected || zname.is_some() || st.ztesting.load(Ordering::SeqCst);
+    let on = connected || (zname.is_some() && pause.is_none()) || st.ztesting.load(Ordering::SeqCst);
     let can = !servers.is_empty() || settings.zapret;
     let toggle_text = if on { trs!("Отключить") } else if pause.is_some() { trs!("Включить сейчас") } else { trs!("Подключить") };
     let toggle = MenuItem::with_id(app, "toggle", toggle_text, can, None::<&str>)?;
     // Пауза — только пока что-то подключено.
-    let pause_menu = Submenu::with_id(app, "pause", trs!("Пауза"), on && !st.ztesting.load(Ordering::SeqCst))?;
+    // В «Без VPN» паузы нет: VPN и так выключен, а zapret пауза не трогает.
+    let pause_menu = Submenu::with_id(app, "pause", trs!("Пауза"), connected && !settings.zapret && !st.ztesting.load(Ordering::SeqCst))?;
     for m in pauseui::CHOICES {
         pause_menu.append(&MenuItem::with_id(app, format!("pause:{m}"), pauseui::choice_label(m), true, None::<&str>)?)?;
     }
@@ -3330,11 +3365,18 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 
 /// Отключить всё: VPN, kill switch, zapret, подбор и DNS (DNS — в фоне: netsh — секунды).
 fn stop_everything(app: &AppHandle, st: &AppState, why: &'static str) {
+    stop_vpn(app, st, why, false);
+}
+
+/// Отключить VPN; `keep_zapret` — zapret гибрида («мимо VPN») оставить работать (пауза).
+fn stop_vpn(app: &AppHandle, st: &AppState, why: &'static str, keep_zapret: bool) {
     let a = app.clone();
     tauri::async_runtime::spawn(async move { dohui::doh_stop_now(&a, why).await });
     stop_core(st);
     kill_off(app, st, why);
-    stop_zapret(st);
+    if !keep_zapret {
+        stop_zapret(st);
+    }
     // После остановки: подбор, увидевший «Стоп», уже видит и смену zgen
     // (значит, «Отключить», а не «Стоп» — ничего не включает обратно).
     st.zcancel.store(true, Ordering::SeqCst);
@@ -3499,7 +3541,8 @@ fn debug_tray_hook(app: AppHandle) {
 fn refresh_tray(app: &AppHandle) {
     let st = app.state::<AppState>();
     let zname = zapret_running_name(&st);
-    let connected = is_connected(&st) || zname.is_some();
+    let pause = pauseui::current(&st);
+    let connected = is_connected(&st) || (pause.is_none() && zname.is_some());
     let auto = st.run.lock().unwrap().as_ref().is_some_and(|r| r.auto);
     let vpn = is_connected(&st);
     let hybrid = vpn && zname.is_some();
@@ -3515,8 +3558,9 @@ fn refresh_tray(app: &AppHandle) {
         if let Ok(icon) = Image::from_bytes(if connected { TRAY_ON } else { TRAY_OFF }) {
             let _ = tray.set_icon(Some(icon));
         }
-        let tip = match (connected, name) {
-            (true, Some(n)) => tr!("rxvpn — подключено: {n}"),
+        let tip = match (connected, name, pause) {
+            (false, _, Some(p)) => pauseui::tray_status(&p, zapret_running(&st)),
+            (true, Some(n), _) => tr!("rxvpn — подключено: {n}"),
             _ => trs!("rxvpn — отключено").to_string(),
         };
         let _ = tray.set_tooltip(Some(tip));
@@ -4891,13 +4935,35 @@ async fn relaunch_admin(app: AppHandle, st: State<'_, AppState>, then: Option<St
 /// dev/release.py ждёт её и без неё не пакует и не подписывает (0.18.0 вышла с окном,
 /// которое не дождалось `get_view`).
 #[tauri::command]
-fn smoke_ready(st: State<'_, AppState>, keys: u32, welcome: bool) {
+async fn smoke_ready(
+    window: tauri::WebviewWindow,
+    keys: u32,
+    welcome: bool,
+) {
+    let st = window.state::<AppState>();
     if !st.smoke {
         return;
     }
-    let body = format!("{{\"version\":\"{}\",\"keys\":{keys},\"welcome\":{welcome}}}", env!("CARGO_PKG_VERSION"));
-    let _ = std::fs::write(st.paths.data.join("smoke.json"), body);
-    std::process::exit(0);
+    static MAIN: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
+    match window.label() {
+        "main" if MAIN.set((keys, welcome)).is_ok() => {
+            toggle_mini(window.app_handle(), tauri::PhysicalPosition::new(500.0, 500.0));
+        }
+        "mini" => {
+            if let Some((main_keys, welcome)) = MAIN.get() {
+                let body = serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "keys": main_keys,
+                    "welcome": welcome,
+                    "mini_keys": keys,
+                });
+                if std::fs::write(st.paths.data.join("smoke.json"), body.to_string()).is_ok() {
+                    std::process::exit(0);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[tauri::command]
@@ -5644,27 +5710,25 @@ pub fn run() {
                 (st.paths.portable, st.paths.protected, st.paths.data.clone(), webview_dir(&st.paths, winsys::is_admin()), s.settings.autostart, s.settings.run_as_admin, s.settings.auto_connect)
             };
             let admin_copy = protected && winsys::is_admin();
-            // Метка «окно с профилем копии уже не открывалось» (у друга антивирус не пускал
-            // msedgewebview2 в Program Files, хотя сам rxvpn писать туда мог). Подложить её
-            // может кто угодно, но вреда нет: запасная папка не хуже основной.
-            let marker = data.join("webview-fallback");
-            let fallback = || if admin_copy { rxvpn_core::protect::fallback_webview_dir() } else { None };
-            let mut first = None;
-            if portable {
-                first = if admin_copy && marker.exists() {
-                    fallback()
-                } else if rxvpn_core::protect::writable(&webview_dir) {
-                    Some(webview_dir.clone())
+            let marker = webview_dir.with_file_name("webview-fallback");
+            let legacy_marker = data.join("webview-fallback");
+            let fallback = || -> std::io::Result<Option<PathBuf>> {
+                if admin_copy {
+                    rxvpn_core::protect::fallback_webview_dir().map(Some).ok_or_else(|| {
+                        std::io::Error::other(trs!("Не удалось определить защищённую папку профиля WebView2"))
+                    })
                 } else {
-                    log(app.handle(), tr!("в {} писать нельзя (антивирус?) — профиль окна во временной папке", webview_dir.display()));
-                    fallback()
-                };
-            }
+                    Ok(None)
+                }
+            };
+            let use_fallback = admin_copy && (marker.exists() || legacy_marker.exists());
+            let first = if use_fallback {
+                fallback()?
+            } else {
+                (admin_copy || portable).then_some(webview_dir.clone())
+            };
             #[cfg(debug_assertions)]
-            if test_bad_webview() {
-                // Проверка запасного пути: файл вместо папки — WebView2 не создастся.
-                first = std::env::current_exe().ok();
-            }
+            let first = if test_bad_webview() { std::env::current_exe().ok() } else { first };
             let make = |dir: Option<PathBuf>| {
                 let mut b = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?.visible(!from_autostart);
                 if let Some(d) = dir {
@@ -5678,11 +5742,19 @@ pub fn run() {
                         let _ = WEBVIEW_DIR.set(d);
                     }
                 }
-                Err(e) if portable => {
+                Err(e) if (portable || admin_copy) && first.is_some() => {
                     log(app.handle(), tr!("окно не открылось с профилем {}: {e} — пробую запасную папку", first.as_deref().map(|p| p.display().to_string()).unwrap_or_default()));
-                    let _ = std::fs::write(&marker, b"");
-                    let fb = fallback();
+                    let fb = if use_fallback {
+                        Some(webview_dir.clone())
+                    } else if smoke {
+                        Some(data.join("webview-recovery"))
+                    } else {
+                        fallback()?
+                    };
                     make(fb.clone())?;
+                    if admin_copy && !use_fallback {
+                        let _ = std::fs::File::create_new(&marker);
+                    }
                     if let Some(d) = fb {
                         let _ = WEBVIEW_DIR.set(d);
                     }
@@ -5691,7 +5763,9 @@ pub fn run() {
             }
 
             #[cfg(debug_assertions)]
-            debug_tray_hook(app.handle().clone());
+            if !winsys::is_admin() {
+                debug_tray_hook(app.handle().clone());
+            }
             if smoke {
                 // Автопроверка: окно есть, дальше — только то, что оно само попросит.
                 // Ни трея, ни автозапуска, ни kill switch, ни фоновых задач с сетью.
@@ -5810,6 +5884,7 @@ pub fn run() {
             rename_group,
             tg_set,
             tg_open,
+            mini_mode,
             diagnose,
             diag_apply,
             check_services,
@@ -5825,7 +5900,9 @@ pub fn run() {
             speed_all,
             speed_all_cancel,
             reportui::problem_report_copy,
-            reportui::problem_report_github,
+            feedback::feedback_options,
+            feedback::feedback_open_chat,
+            feedback::feedback_send,
             pauseui::pause_vpn,
             reportui::problem_report_save,
             wl_check,
@@ -5846,6 +5923,7 @@ pub fn run() {
             download_core,
             vpsui::vps_probe,
             updui::update_check,
+            updui::update_status,
             updui::update_apply,
             vpsui::vps_install,
             vpsui::vps_restart,

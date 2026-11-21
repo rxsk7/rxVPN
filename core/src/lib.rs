@@ -51,3 +51,6 @@ pub use xray::{
     Rule, RuleTarget, RunOpts, Settings, SiteRoute, SiteServer, Upstream, GEOIP_RU, GEOSITE_RU,
     PROBE_URLS_HTTP,
 };
+
+#[cfg(all(windows, test))]
+mod registry_tests;

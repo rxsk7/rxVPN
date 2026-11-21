@@ -6,26 +6,6 @@
 use std::time::Duration;
 
 #[test]
-fn autostart_roundtrip() {
-    let line = r#""C:\rxvpn test\rxvpn.exe" --autostart"#;
-    rxvpn_core::winsys::set_autostart(true, line).unwrap();
-    assert_eq!(rxvpn_core::winsys::autostart_command().as_deref(), Some(line));
-    rxvpn_core::winsys::set_autostart(false, line).unwrap();
-    assert_eq!(rxvpn_core::winsys::autostart_command(), None);
-    // повторное выключение — не ошибка
-    rxvpn_core::winsys::set_autostart(false, line).unwrap();
-}
-
-#[test]
-fn system_proxy_roundtrip() {
-    use rxvpn_core::sysproxy;
-    sysproxy::enable("127.0.0.1:10901").unwrap();
-    assert_eq!(sysproxy::current().as_deref(), Some("127.0.0.1:10901"));
-    sysproxy::cleanup_stale("127.0.0.1:10901");
-    assert_eq!(sysproxy::current(), None);
-}
-
-#[test]
 fn is_admin_does_not_crash() {
     let _ = rxvpn_core::winsys::is_admin();
 }

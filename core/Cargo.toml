@@ -1,6 +1,6 @@
 [package]
 name = "rxvpn-core"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2021"
 build = "build.rs"
 description = "Ядро rxvpn: парсинг ссылок, конфиг Xray, запуск, системный прокси"
@@ -55,3 +55,6 @@ windows-sys = { version = "0.59", features = ["Win32_Networking_WinInet", "Win32
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Registry"] }

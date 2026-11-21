@@ -204,5 +204,9 @@ body.simple #tabs button[data-page="routes"],
 body.simple #tabs button[data-page="bypass"],
 body.simple #route-home,
 body.simple #home-tools,
+body.simple #pause-row,
+body.simple #health,
+body.simple #btn-help,
+body.simple #speed,
 body.simple #log-box { display: none; }
 body.simple .home-side .mode-block { grid-column: 1 / -1; }

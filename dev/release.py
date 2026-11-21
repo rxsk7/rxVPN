@@ -17,6 +17,7 @@ rxvpn-update.key и pubkey.txt. Репозиторий обновлений — 
 
 Ничего не публикует: в конце — три файла в dist и их SHA-256. Релиз на GitHub — руками.
 """
+import csv
 import ctypes
 import hashlib
 import json
@@ -70,12 +71,12 @@ def toml_version(path):
 
 def whatsnew_has(html, ver):
     """Есть ли в блоке «Что нового» окна (#whatsnew) номер версии x.y (0.19.1 → «0.19»)."""
-    m = re.search(r'id="whatsnew".*?(?=<div class="group">)', html, re.S)
+    m = re.search(r'id="whatsnew".*?(?=</section>)', html, re.S)
     xy = ".".join(ver.split(".")[:2])
     return bool(m and re.search(r"(?<![\d.])" + re.escape(xy) + r"(?!\d)", m.group(0)))
 
 
-def smoke(built, ver):
+def smoke(built, ver, blocked_profile=False):
     """Запустить собранный exe на пустой папке данных и дождаться, что настоящее окно ответило.
 
     Копия exe + пустая data рядом (портативный режим) во временной папке, запуск с --smoke:
@@ -99,11 +100,33 @@ def smoke(built, ver):
 
     try:
         shutil.copyfile(built, exe)
+        loader = os.path.join(DIST, "rxvpn", "WebView2Loader.dll")
+        if sha256(loader) != "86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5":
+            die("WebView2Loader.dll не совпадает с проверенной portable-библиотекой")
+        shutil.copyfile(loader, os.path.join(tmp, "WebView2Loader.dll"))
         os.mkdir(os.path.join(tmp, "data"))
+        if blocked_profile:
+            profile = os.path.join(tmp, "data", "webview")
+            os.mkdir(profile)
+            with open(os.path.join(profile, "EBWebView"), "xb"):
+                pass
         admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
         print(f"→ автопроверка окна: {exe} --smoke (жду до {SMOKE_WAIT} с{', запуск без прав администратора' if admin else ''})")
         if admin:
-            subprocess.run(["runas", "/trustlevel:0x20000", f'"{exe}" --smoke'], cwd=tmp, stdout=subprocess.DEVNULL)
+            # mkdtemp оставляет доступ владельцу (при повышении это часто Administrators).
+            # Обычной копии нужен RX на exe и запись только в собственную папку data.
+            system = ctypes.create_unicode_buffer(32768)
+            if not ctypes.windll.kernel32.GetSystemDirectoryW(system, len(system)):
+                raise ctypes.WinError()
+            def tool(name):
+                return os.path.join(system.value, name + ".exe")
+            who = subprocess.check_output([tool("whoami"), "/user", "/fo", "csv", "/nh"])
+            sid = next(csv.reader([who.decode("ascii", errors="replace")]))[1]
+            if not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid):
+                die("не удалось определить SID для проверки окна")
+            for path, rights in [(tmp, "(OI)(CI)RX"), (os.path.join(tmp, "data"), "(OI)(CI)M")]:
+                subprocess.run([tool("icacls"), path, "/grant", f"*{sid}:{rights}"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([tool("runas"), "/trustlevel:0x20000", subprocess.list2cmdline([exe, "--smoke"])], cwd=tmp, check=True)
         else:
             subprocess.Popen([exe, "--smoke"], cwd=tmp)
         started = time.monotonic()
@@ -128,9 +151,12 @@ def smoke(built, ver):
                 time.sleep(0.2)
         if not got or got.get("version") != ver:
             die(f"автопроверка: окно ответило версией {got and got.get('version')}, а выпускается {ver}")
-        if not got.get("keys") or got.get("welcome") is not True:
+        if not got.get("keys") or not got.get("mini_keys") or got.get("welcome") is not True:
             die(f"автопроверка: окно ответило, но главная не та (пустая папка данных → мастер первого запуска): {got}")
-        print(f"  окно ответило за {time.monotonic() - started:.0f} с: версия {got['version']}, полей в get_view — {got['keys']}, мастер первого запуска показан")
+        expected = "webview-recovery" if blocked_profile else "webview"
+        if not os.path.isdir(os.path.join(tmp, "data", expected, "EBWebView")):
+            die(f"WebView2 не создал EBWebView в {expected}")
+        print(f"  окно ответило за {time.monotonic() - started:.0f} с: версия {got['version']}, полей в get_view — {got['keys']}, мастер первого запуска и мини-окно показаны")
     finally:
         for _ in range(20):  # WebView2 отпускает профиль не сразу
             shutil.rmtree(tmp, ignore_errors=True)

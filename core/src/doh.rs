@@ -204,11 +204,17 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     } else {
         cfg.listen.clone()
     };
-    let mut tasks = Vec::new();
+    let mut sockets = Vec::new();
     let mut addrs = Vec::new();
     for (i, want) in listen.iter().enumerate() {
         if !want.ip().is_loopback() {
             return Err(trs!("DoH: слушать можно только 127.0.0.1 / ::1").into());
+        }
+        if want.port() == 0 {
+            let (udp, tcp) = bind_ephemeral(*want).await.map_err(|e| port_err(want, &e))?;
+            addrs.push(tcp.local_addr().map_err(|e| e.to_string())?);
+            sockets.push((udp, tcp));
+            continue;
         }
         let udp = match UdpSocket::bind(want).await {
             Ok(s) => s,
@@ -219,11 +225,34 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         let at = udp.local_addr().map_err(|e| e.to_string())?;
         let tcp = TcpListener::bind(at).await.map_err(|e| port_err(&at, &e))?;
         addrs.push(at);
+        sockets.push((udp, tcp));
+    }
+    // Ошибка второго адреса должна освободить и первый. Drop у JoinHandle
+    // оставляет задачу работающей, поэтому запускаем их после всех bind.
+    let mut tasks = Vec::new();
+    for (udp, tcp) in sockets {
         tasks.push(tokio::spawn(udp_loop(Arc::new(udp), shared.clone())));
         tasks.push(tokio::spawn(tcp_loop(tcp, shared.clone())));
     }
     let label = cfg.upstream.host.clone();
     Ok(Running { stats, addrs, label, tasks })
+}
+
+async fn bind_ephemeral(want: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
+    use std::io::ErrorKind;
+    // Порт, выбранный Windows для UDP, может быть зарезервирован для TCP.
+    // Держим TCP открытым, пока пробуем тот же номер для UDP.
+    let mut retries = 8;
+    loop {
+        let tcp = TcpListener::bind(want).await?;
+        match UdpSocket::bind(tcp.local_addr()?).await {
+            Ok(udp) => return Ok((udp, tcp)),
+            Err(e) if retries > 0 && matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
+                retries -= 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn port_err(a: &SocketAddr, e: &std::io::Error) -> String {

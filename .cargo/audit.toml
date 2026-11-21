@@ -9,4 +9,5 @@ ignore = [
 ]
 # НЕ в списке и ждут обновления сверху:
 #   RUSTSEC-2026-0459 libsqlite3-sys 0.38.2 — держит Arti (tor-dirmgr требует rusqlite < 0.41);
-#   RUSTSEC-2026-0387 crypto-bigint 0.5.5 — приходит с rsa 0.9.
+#   RUSTSEC-2026-0387 crypto-bigint 0.5.5 — записан в Cargo.lock через elliptic-curve 0.13.
+#   Для тестовой сборки 0.21.0 Windows x64 cargo tree не показывает эту версию в графе rxvpn.
