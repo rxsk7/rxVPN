@@ -101,6 +101,19 @@ mod imp {
 
 pub use imp::{autostart_command, is_admin, relaunch_as_admin, run_as_admin_exe, set_autostart};
 
+pub fn uac_enabled() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+        let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", KEY_READ)
+            .ok()?;
+        return key.get_value::<u32, _>("EnableLUA").ok().map(|value| value != 0);
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// Окно с сообщением (до того, как есть окно программы). Вне Windows — в stderr.
 pub fn message_box(title: &str, text: &str) {
     #[cfg(windows)]
@@ -184,8 +197,9 @@ fn shell_elevated() -> Option<bool> {
 /// (Raymond Chen, «How can I launch an unelevated process from my elevated process»):
 /// окно рабочего стола → его вид → объект Shell.Application того же Проводника → ShellExecute.
 #[cfg(windows)]
-fn shell_execute_as_user(url: &str) -> Result<(), String> {
-    let url = url.to_string();
+fn shell_execute_as_user(target: &str, arguments: Option<&str>) -> Result<(), String> {
+    let target = target.to_string();
+    let arguments = arguments.map(str::to_owned);
     // COM — в своём потоке (STA), чтобы не зависеть от того, как его настроил Tauri.
     std::thread::spawn(move || unsafe {
         use windows::core::{Interface, BSTR};
@@ -211,7 +225,8 @@ fn shell_execute_as_user(url: &str) -> Result<(), String> {
             let fv: IShellFolderViewDual = bg.cast()?;
             let shell: IShellDispatch2 = fv.Application()?.cast()?;
             let empty = VARIANT::default();
-            shell.ShellExecute(&BSTR::from(url.as_str()), &empty, &empty, &empty, &i4(1)) // SW_SHOWNORMAL
+            let args = arguments.as_deref().map_or_else(VARIANT::default, VARIANT::from);
+            shell.ShellExecute(&BSTR::from(target.as_str()), &args, &empty, &empty, &i4(1)) // SW_SHOWNORMAL
         })();
         if inited {
             CoUninitialize();
@@ -220,6 +235,62 @@ fn shell_execute_as_user(url: &str) -> Result<(), String> {
     })
     .join()
     .map_err(|_| trs!("поток упал").to_string())?
+}
+
+/// Relaunch the same executable through the verified, unelevated Windows shell.
+pub fn restart_for_webview_recovery() -> Result<(), String> {
+    restart_gui_as_user("--relaunched --webview-recovery")
+}
+
+pub fn restart_arch_v2_gui(autostart: bool, connect: bool, smoke: bool, data: Option<&std::path::Path>) -> Result<(), String> {
+    let mut args = "--relaunched --standard-ui".to_string();
+    if smoke {
+        args.push_str(" --smoke");
+    }
+    if autostart {
+        args.push_str(" --autostart");
+    }
+    if connect {
+        args.push_str(" --connect");
+    }
+    if let Some(path) = data.filter(|path| crate::protect::valid_data_dir(path)) {
+        let path = path.to_string_lossy();
+        // A backslash immediately before the closing quote must be escaped.
+        let trailing = path.len() - path.trim_end_matches('\\').len();
+        args.push_str(&format!(" --data \"{path}{}\"", "\\".repeat(trailing)));
+    }
+    #[cfg(windows)]
+    {
+        if shell_elevated() == Some(false) && restart_gui_as_user(&args).is_ok() {
+            return Ok(());
+        }
+        // Explorer can itself be elevated on machines with UAC disabled.
+        // Windows Basic User runs the same binary with a restricted token.
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let runas = windows_exe(r"System32\runas.exe").ok_or_else(|| std::io::Error::last_os_error().to_string())?;
+        let status = std::process::Command::new(&runas)
+            .current_dir(runas.parent().unwrap())
+            .arg("/trustlevel:0x20000")
+            .arg(format!("\"{}\" {args}", exe.display()))
+            .creation_flags(0x0800_0000)
+            .status().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("runas /trustlevel:0x20000 ({status})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    restart_gui_as_user(&args)
+}
+
+fn restart_gui_as_user(_arguments: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    if shell_elevated() == Some(false) {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        return shell_execute_as_user(&exe.to_string_lossy(), Some(_arguments));
+    }
+    Err(trs!("Для запуска без повышения нужен Проводник Windows с обычными правами.").into())
 }
 
 /// Есть ли в Windows программа для ссылок `scheme://` (только спрашиваем, ничего не запускаем).
@@ -295,7 +366,7 @@ fn open_unelevated(url: &str, no_shell: impl FnOnce() -> String) -> Result<(), S
                 // `explorer.exe ссылка` свежая Windows 11 уже не открывает (показывает
                 // «Документы»), поэтому просим сам Проводник через его COM-интерфейс.
                 Some(false) => {
-                    return shell_execute_as_user(url).map_err(|e| tr!("не открылось: {e}"));
+                    return shell_execute_as_user(url, None).map_err(|e| tr!("не открылось: {e}"));
                 }
                 // Проводник сам с правами администратора: у пользователя всё и так от админа —
                 // открыть напрямую ничего не повышает (ниже, как без прав).
@@ -345,10 +416,10 @@ pub fn program_files() -> Option<std::path::PathBuf> {
     known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
 }
 
-pub fn common_program_files() -> Option<std::path::PathBuf> {
+pub fn program_data() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
-        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFilesCommon)
+        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
     }
     #[cfg(not(windows))]
     {
@@ -868,7 +939,7 @@ mod shell_exec_tests {
     #[test]
     #[ignore]
     fn open_as_user_live() {
-        super::shell_execute_as_user("tg://resolve?domain=durov&post=1").unwrap();
+        super::shell_execute_as_user("tg://resolve?domain=durov&post=1", None).unwrap();
     }
 }
 

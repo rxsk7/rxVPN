@@ -141,7 +141,7 @@ fn single_instance_mutex() {
 
 /// Движок zapret: берём официальный из папки Flowseal (ZAPRET_DIR), файлы
 /// блокируются от подмены, winws запускается с чистым окружением.
-/// Под Wine драйвер WinDivert не грузится — тогда ждём внятную ошибку winws.
+/// Для живой проверки требуется Windows с работающим драйвером WinDivert.
 #[test]
 #[ignore]
 fn zapret_engine_locked_and_launched() {
@@ -172,26 +172,13 @@ fn zapret_engine_locked_and_launched() {
     let (_, lock2) = zapret::engine_lock(&engine).unwrap();
     drop(lock2);
 
-    // Служба WinDivert от другой программы: чужой драйвер — отказ, тот же официальный — можно.
-    {
-        use winreg::enums::HKEY_LOCAL_MACHINE;
-        let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
-        let (key, _) = hklm.create_subkey(r"SYSTEM\CurrentControlSet\Services\WinDivert").unwrap();
-        let fake = work.join("other.sys");
-        std::fs::write(&fake, b"not a driver").unwrap();
-        key.set_value("ImagePath", &format!(r"\??\{}", fake.display())).unwrap();
-        let e = zapret::engine_lock(&engine).err().expect("чужой драйвер");
-        assert!(e.contains("чужой драйвер"), "{e}");
-        key.set_value("ImagePath", &r"\\attacker\share\WinDivert64.sys".to_string()).unwrap();
-        assert!(zapret::engine_lock(&engine).is_err(), "сетевой путь");
-        let copy = work.join("WinDivert64.sys");
-        std::fs::copy(engine.join("WinDivert64.sys"), &copy).unwrap();
-        key.set_value("ImagePath", &format!(r"\??\{}", copy.display())).unwrap();
-        let (_, l3) = zapret::engine_lock(&engine).expect("официальный драйвер в другой папке");
-        assert!(std::fs::OpenOptions::new().write(true).open(&copy).is_err(), "его тоже не подменить");
-        drop(l3);
-        hklm.delete_subkey_all(r"SYSTEM\CurrentControlSet\Services\WinDivert").unwrap();
-    }
+    // Registry overrides are process-wide. Run the service-path test alone,
+    // with HKLM mapped to a disposable HKCU key before any service writes.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["zapret_driver_path_in_private_registry", "--exact", "--ignored"])
+        .env("RXVPN_QA_DRIVER_DIR", &work)
+        .status().unwrap();
+    assert!(status.success());
 
     // Окружение у движка — только системное.
     std::env::set_var("RXVPN_LEAK_TEST", "1");
@@ -214,12 +201,25 @@ fn zapret_engine_locked_and_launched() {
     let r = EngineProcess::start(&engine.join("winws.exe"), &args, &run, Duration::from_millis(1500), move |l| o2.lock().unwrap().push(l), || {});
     eprintln!("winws «{}»: {}", s.name, match &r { Ok(_) => "работает".to_string(), Err(e) => e.clone() });
     eprintln!("вывод winws:\n{}", out.lock().unwrap().join("\n"));
-    if let Err(e) = &r {
-        assert!(e.contains("winws.exe завершился"), "{e}");
-    }
+    assert!(r.is_ok(), "winws did not start: {:?}", r.as_ref().err());
     drop(r);
     drop(lock);
 
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+#[ignore = "requires a pinned official winws engine"]
+fn bundled_zapret_strategies_dry_run() {
+    use rxvpn_core::zapret;
+    let source = std::env::var_os("ZAPRET_QA_ENGINE").expect("set ZAPRET_QA_ENGINE to the official engine directory");
+    let work = std::env::temp_dir().join(format!("rxvpn-dry-{}", rxvpn_core::vps::plan::uuid_v4()));
+    let (engine, dir, run) = (work.join("engine"), work.join("strategies"), work.join("run"));
+    zapret::engine_from_folder(std::path::Path::new(&source), &engine).unwrap();
+    zapret::ensure_builtin(&dir, 0).unwrap();
+    let scan = zapret::scan(&dir, false).unwrap();
+    assert!(!scan.strategies.is_empty());
+    let (_, lock) = zapret::engine_lock(&engine).unwrap();
     // Все стратегии папки: winws сам проверяет разобранные нами аргументы
     // (--dry-run: разобрать опции, прочитать файлы и выйти с кодом 0).
     let mut bad = Vec::new();
@@ -233,7 +233,7 @@ fn zapret_engine_locked_and_launched() {
     }
     // Гибрид: тот же winws, но с --wf-iface и исключением адресов VPN-серверов в каждом профиле.
     let h = zapret::Hybrid { iface: Some(1), exclude: vec!["203.0.113.7".parse().unwrap(), "2001:db8::1".parse().unwrap()] };
-    for s in scan.strategies.iter().take(2) {
+    for s in &scan.strategies {
         let mut args = zapret::prepare_hybrid(&dir, s, &run, &h).unwrap();
         args.push("--dry-run".into());
         let o = std::process::Command::new(engine.join("winws.exe")).args(&args).current_dir(&run).output().unwrap();
@@ -243,6 +243,7 @@ fn zapret_engine_locked_and_launched() {
     }
     eprintln!("dry-run: {} стратегий, не приняты: {}", scan.strategies.len(), bad.len());
     assert!(bad.is_empty(), "{}", bad.join("\n---\n"));
+    drop(lock);
     let _ = std::fs::remove_dir_all(&work);
 }
 
@@ -272,4 +273,41 @@ fn state_sealed_roundtrip() {
     assert!(locked && empty.servers.is_empty());
     assert_eq!(std::fs::read(&p).unwrap(), bad);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "called by zapret_engine_locked_and_launched"]
+fn zapret_driver_path_in_private_registry() {
+    use windows_sys::Win32::System::Registry::{RegOverridePredefKey, HKEY_LOCAL_MACHINE};
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    use rxvpn_core::zapret;
+
+    let Some(work) = std::env::var_os("RXVPN_QA_DRIVER_DIR").map(std::path::PathBuf::from) else { return };
+    assert!(std::env::args().any(|arg| arg == "--exact"));
+    let engine = work.join("engine");
+    let scratch = format!(r"Software\rxvpn-driver-test-{}", rxvpn_core::vps::plan::uuid_v4());
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let (root, _) = user.create_subkey(&scratch).unwrap();
+    assert_eq!(unsafe { RegOverridePredefKey(HKEY_LOCAL_MACHINE, root.raw_handle()) }, 0);
+    let result = std::panic::catch_unwind(|| {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let (key, _) = hklm.create_subkey(r"SYSTEM\CurrentControlSet\Services\WinDivert").unwrap();
+        let fake = work.join("other.sys");
+        std::fs::write(&fake, b"not a driver").unwrap();
+        key.set_value("ImagePath", &format!(r"\??\{}", fake.display())).unwrap();
+        let e = zapret::engine_lock(&engine).err().expect("чужой драйвер");
+        assert!(e.contains("чужой драйвер"), "{e}");
+        key.set_value("ImagePath", &r"\\attacker\share\WinDivert64.sys".to_string()).unwrap();
+        assert!(zapret::engine_lock(&engine).is_err(), "сетевой путь");
+        let copy = work.join("WinDivert64.sys");
+        std::fs::copy(engine.join("WinDivert64.sys"), &copy).unwrap();
+        key.set_value("ImagePath", &format!(r"\??\{}", copy.display())).unwrap();
+        let (_, l3) = zapret::engine_lock(&engine).expect("официальный драйвер в другой папке");
+        assert!(std::fs::OpenOptions::new().write(true).open(&copy).is_err(), "его тоже не подменить");
+        drop(l3);
+    });
+    assert_eq!(unsafe { RegOverridePredefKey(HKEY_LOCAL_MACHINE, std::ptr::null_mut()) }, 0);
+    drop(root);
+    user.delete_subkey_all(&scratch).unwrap();
+    if let Err(error) = result { std::panic::resume_unwind(error); }
 }

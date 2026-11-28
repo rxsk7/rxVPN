@@ -1,6 +1,7 @@
 //! Хранилище: сервера, подписки, настройки. Один JSON-файл.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -176,29 +177,33 @@ impl Store {
         s
     }
 
-    /// Как `load`, плюс true, если файл зашифрован (DPAPI) и расшифровать его тут
-    /// нельзя: другой комп или другая учётка. Такой файл не трогаем и не затираем —
-    /// вызывающий не должен сохранять поверх него.
+    /// Как `load`, плюс true, если исходный файл нельзя прочитать, расшифровать
+    /// или безопасно отложить. Вызывающий не должен сохранять поверх него.
     pub fn load_ex(path: &Path) -> (Self, bool) {
-        let Ok(bytes) = std::fs::read(path) else {
-            // Нет state.json — первый запуск: настройки «для новых» (fresh).
-            return (if path.exists() { Self::default() } else { Self::fresh() }, false);
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return (Self::fresh(), false);
+            }
+            Err(_) => return (Self::default(), true),
         };
         let text = match unseal(&bytes) {
             Some(Ok(plain)) => String::from_utf8_lossy(&plain).into_owned(),
             Some(Err(_)) => return (Self::default(), true),
             None => String::from_utf8_lossy(&bytes).into_owned(),
         };
-        (Self::parse_or_set_aside(path, &text), false)
+        Self::parse_or_set_aside(path, &text)
     }
 
-    fn parse_or_set_aside(path: &Path, text: &str) -> Self {
+    fn parse_or_set_aside(path: &Path, text: &str) -> (Self, bool) {
         match serde_json::from_str::<Self>(text) {
             Ok(mut s) => {
                 s.fix_names();
                 s.vps.retain(|v| v.sane());
                 s.sync_warp();
-                s
+                (s, false)
             }
             Err(_) => {
                 // Битый файл не затираем молча пустым: откладываем в сторону,
@@ -207,8 +212,9 @@ impl Store {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let _ = std::fs::rename(path, path.with_extension(format!("broken-{stamp}.json")));
-                Self::default()
+                let nonce = crate::vps::plan::uuid_v4();
+                let kept = std::fs::rename(path, path.with_extension(format!("broken-{stamp}-{nonce}.json"))).is_ok();
+                (Self::default(), !kept)
             }
         }
     }
@@ -219,15 +225,22 @@ impl Store {
         }
         // Пишем во временный файл и переименовываем — чтобы не потерять всё,
         // если комп выключится посреди записи.
-        let tmp = path.with_extension("json.tmp");
+        let nonce = crate::vps::plan::uuid_v4();
+        let tmp = path.with_extension(format!("json-{nonce}.tmp"));
         let json = serde_json::to_vec_pretty(self).unwrap();
         let data = if self.settings.encrypt_state && cfg!(windows) {
             seal(&json).map_err(std::io::Error::other)?
         } else {
             json
         };
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, path)
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let written = file.write_all(&data).and_then(|_| file.sync_all());
+        drop(file);
+        let result = written.and_then(|_| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Запасной вариант того же сервера: та же подписка и тот же адрес, но другой протокол
@@ -661,6 +674,59 @@ mod tests {
         // У старых пользователей (state.json есть) — без изменений.
         let d0 = Settings::default();
         assert_eq!((d0.socks_port, d0.encrypt_state), (10900, false));
+    }
+
+    #[test]
+    fn legacy_state_keeps_servers_ports_and_protection_options() {
+        let dir = std::env::temp_dir().join(crate::vps::plan::uuid_v4());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let old_tmp = path.with_extension("json.tmp");
+        std::fs::write(&old_tmp, b"previous temporary file").unwrap();
+        let mut legacy = Store::default();
+        legacy.import_links("trojan://old-password@legacy.example:443#Saved-server");
+        let selected = legacy.servers[0].id.clone();
+        legacy.selected = Some(selected.clone());
+        legacy.add_subscription("Words", "https://legacy.example/sub");
+        legacy.settings.tun = true;
+        legacy.settings.kill_switch = true;
+        legacy.settings.http_port = 19091;
+        legacy.settings.socks_port = 19090;
+        legacy.settings.run_as_admin = true;
+        for encrypted in [false, cfg!(windows)] {
+            legacy.settings.encrypt_state = encrypted;
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            let source = if encrypted { seal(&bytes).unwrap() } else { bytes };
+            std::fs::write(&path, &source).unwrap();
+            let (loaded, locked) = Store::load_ex(&path);
+            assert!(!locked);
+            assert_eq!(loaded.selected.as_deref(), Some(selected.as_str()));
+            assert_eq!(loaded.servers[0].address, "legacy.example");
+            assert_eq!(loaded.subscriptions[0].url, "https://legacy.example/sub");
+            assert_eq!((loaded.settings.socks_port, loaded.settings.http_port), (19090, 19091));
+            assert!(loaded.settings.tun && loaded.settings.kill_switch && loaded.settings.run_as_admin);
+            assert_eq!(loaded.settings.encrypt_state, encrypted);
+            assert_eq!(std::fs::read(&path).unwrap(), source);
+            loaded.save(&path).unwrap();
+            let (resaved, locked) = Store::load_ex(&path);
+            assert!(!locked && resaved.settings.tun && resaved.settings.kill_switch);
+        }
+        assert_eq!(std::fs::read(&old_tmp).unwrap(), b"previous temporary file");
+        std::fs::remove_file(old_tmp).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&path, b"{invalid").unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            assert!(Store::load_ex(&path).1);
+            assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
+            drop(held);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(Store::load_ex(&path).1);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

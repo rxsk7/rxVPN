@@ -13,6 +13,7 @@ mod imp {
     use winreg::RegKey;
 
     const PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const GUARD: &str = "RxvpnProxyGuardV2";
 
     fn key(write: bool) -> io::Result<RegKey> {
         let flags = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
@@ -21,10 +22,45 @@ mod imp {
 
     pub fn enable(http_addr: &str) -> io::Result<()> {
         let k = key(true)?;
-        k.set_value("ProxyEnable", &1u32)?;
+        set_proxy(&k, http_addr)
+    }
+
+    fn set_proxy(k: &RegKey, http_addr: &str) -> io::Result<()> {
         k.set_value("ProxyServer", &http_addr.to_string())?;
         k.set_value("ProxyOverride", &BYPASS.to_string())?;
+        k.set_value("ProxyEnable", &1u32)?;
         refresh();
+        Ok(())
+    }
+
+    pub fn enable_guarded(http_addr: &str) -> io::Result<()> {
+        let k = key(true)?;
+        // Write the marker first so a crash between registry writes can still be
+        // recovered if Windows has already adopted this proxy.
+        k.set_value(GUARD, &http_addr.to_string())?;
+        set_proxy(&k, http_addr)
+    }
+
+    pub fn recover_guard() -> Option<String> {
+        let k = key(false).ok()?;
+        let address: String = k.get_value(GUARD).ok()?;
+        let parsed: std::net::SocketAddrV4 = address.parse().ok()?;
+        if parsed.ip().is_loopback() && parsed.port() != 0 && current().as_ref() == Some(&address) {
+            Some(address)
+        } else {
+            None
+        }
+    }
+
+    pub fn release_guard(address: &str) -> io::Result<()> {
+        let k = key(true)?;
+        if k.get_value::<String, _>(GUARD).ok().as_deref() == Some(address) {
+            super::disable_if_current(address)?;
+            match k.delete_value(GUARD) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -75,14 +111,30 @@ mod imp {
     pub fn current() -> Option<String> {
         None
     }
+    pub fn enable_guarded(http_addr: &str) -> io::Result<()> {
+        enable(http_addr)
+    }
+    pub fn recover_guard() -> Option<String> {
+        None
+    }
+    pub fn release_guard(_address: &str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-pub use imp::{current, disable, enable};
+pub use imp::{current, disable, enable, enable_guarded, recover_guard, release_guard};
+
+/// Release the proxy only while Windows still points to the address we set.
+pub fn disable_if_current(address: &str) -> std::io::Result<bool> {
+    if current().as_deref() != Some(address) {
+        return Ok(false);
+    }
+    disable()?;
+    Ok(true)
+}
 
 /// Если прошлый запуск упал и оставил прокси на наш порт — интернет у человека
 /// не работает. При старте убираем такой "хвост".
 pub fn cleanup_stale(our_addr: &str) {
-    if current().as_deref() == Some(our_addr) {
-        let _ = disable();
-    }
+    let _ = disable_if_current(our_addr);
 }

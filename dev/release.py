@@ -28,10 +28,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-DIST = os.path.join(ROOT, "dist")
+# Из worktree можно явно выбрать общую папку выдачи.
+DIST = os.path.abspath(os.environ.get("RXVPN_DIST_DIR") or os.path.join(ROOT, "dist"))
 REPO = os.environ.get("RXVPN_UPDATE_REPO", "rxsk7/rxVPN")
 KEYS = os.environ.get("RXVPN_KEY_DIR", os.path.normpath(os.path.join(ROOT, "..", "rxvpn-keys")))
 
@@ -62,6 +64,55 @@ def sha256(path):
     return h.hexdigest()
 
 
+def audit_windows(features=()):
+    if not shutil.which("cargo-audit"):
+        die("для выпуска нужен cargo-audit")
+    # RustSec checks Cargo.lock, which also contains optional dependencies
+    # outside of the normal Windows build graph.
+    graph = run([
+        "cargo", "tree", "--locked", "--target", "x86_64-pc-windows-msvc",
+        "-p", "rxvpn", "-e", "normal,build", "--prefix", "none", *features,
+    ], capture=True)
+    args = ["cargo", "audit", "--target-os", "windows", "--target-arch", "x86_64"]
+    if not any(line.startswith("crypto-bigint v0.5.5") for line in graph.splitlines()):
+        print("  RUSTSEC-2026-0387: crypto-bigint 0.5.5 отсутствует в графе сборки Windows x64")
+        args.extend(["--ignore", "RUSTSEC-2026-0387"])
+    run(args)
+
+
+def stage_release(built, ver, prev, key, pub, notes, stage):
+    portable = os.path.join(stage, "rxvpn")
+    shutil.copytree(os.path.join(DIST, "rxvpn"), portable)
+    exe = os.path.join(portable, "rxvpn.exe")
+    shutil.copyfile(built, exe)
+    zip_path = os.path.join(stage, f"rxvpn-portable-{ver}.zip")
+    run([sys.executable, "dev/pack.py", portable, zip_path])
+    with zipfile.ZipFile(zip_path) as archive:
+        with archive.open("rxvpn/rxvpn.exe") as zipped:
+            if hashlib.file_digest(zipped, "sha256").hexdigest() != sha256(exe):
+                die("rxvpn.exe в архиве отличается от файла для обновления")
+
+    url = f"https://github.com/{REPO}/releases/download/v{ver}/rxvpn.exe"
+    out = run(["cargo", "run", "--locked", "-q", "-p", "rxvpn-core", "--example", "sign", "--", "sign", key, exe, ver, url, notes], capture=True)
+    if json.loads(out)["notes"] != notes:
+        die("«что нового» в манифесте исказилось (кодировка консоли?)")
+    man_path = os.path.join(stage, "manifest.json")
+    with open(man_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(out)
+    check = ["cargo", "run", "--locked", "-q", "-p", "rxvpn-core", "--example", "verify_manifest", "--", man_path, exe, REPO, pub]
+    ok = run(check + [prev], capture=True)
+    if "OK" not in ok or "совпадает: true; размер совпадает: true" not in ok:
+        die(f"манифест не прошёл проверку с версии {prev}:\n{ok}")
+    back = subprocess.run(check + [ver], cwd=ROOT, text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE).stdout
+    if "не новее" not in back:
+        die(f"манифест принят на ту же версию {ver} — откат не запрещён:\n{back}")
+
+    # Keep the public files untouched until the staged ZIP and updater agree.
+    os.replace(exe, os.path.join(DIST, "rxvpn", "rxvpn.exe"))
+    os.replace(zip_path, os.path.join(DIST, os.path.basename(zip_path)))
+    os.replace(man_path, os.path.join(DIST, "manifest.json"))
+
+
 def toml_version(path):
     for line in open(os.path.join(ROOT, path), encoding="utf-8"):
         if line.startswith("version = "):
@@ -76,7 +127,7 @@ def whatsnew_has(html, ver):
     return bool(m and re.search(r"(?<![\d.])" + re.escape(xy) + r"(?!\d)", m.group(0)))
 
 
-def smoke(built, ver, blocked_profile=False):
+def smoke(built, ver, blocked_profile=False, arch_v2=False):
     """Запустить собранный exe на пустой папке данных и дождаться, что настоящее окно ответило.
 
     Копия exe + пустая data рядом (портативный режим) во временной папке, запуск с --smoke:
@@ -126,7 +177,10 @@ def smoke(built, ver, blocked_profile=False):
                 die("не удалось определить SID для проверки окна")
             for path, rights in [(tmp, "(OI)(CI)RX"), (os.path.join(tmp, "data"), "(OI)(CI)M")]:
                 subprocess.run([tool("icacls"), path, "/grant", f"*{sid}:{rights}"], check=True, stdout=subprocess.DEVNULL)
-            subprocess.run([tool("runas"), "/trustlevel:0x20000", subprocess.list2cmdline([exe, "--smoke"])], cwd=tmp, check=True)
+            if arch_v2:
+                subprocess.Popen([exe, "--smoke"], cwd=tmp)
+            else:
+                subprocess.run([tool("runas"), "/trustlevel:0x20000", subprocess.list2cmdline([exe, "--smoke"])], cwd=tmp, check=True)
         else:
             subprocess.Popen([exe, "--smoke"], cwd=tmp)
         started = time.monotonic()
@@ -178,6 +232,8 @@ def main():
 
     # 1. Версия везде одна.
     ver = json.load(open(os.path.join(ROOT, "src-tauri", "tauri.conf.json"), encoding="utf-8"))["version"]
+    v2 = tuple(map(int, ver.split("."))) >= (0, 21, 0)
+    workspace_features = ["--features", "rxvpn/arch-v2"] if v2 else []
     for p in ["core/Cargo.toml", "src-tauri/Cargo.toml", "i18n-macros/Cargo.toml"]:
         if toml_version(p) != ver:
             die(f"{p}: версия {toml_version(p)}, а в tauri.conf.json — {ver}")
@@ -218,48 +274,31 @@ def main():
 
     # 5. Тесты, переводы, известные уязвимости.
     if "--skip-tests" not in flags:
-        run(["cargo", "test", "-p", "rxvpn-core"])
+        run(["cargo", "test", "--locked", "--workspace", *workspace_features])
         py_env = dict(os.environ, PYTHONIOENCODING="utf-8")
         run([sys.executable, "scripts/i18n_check.py"], env=py_env)
-        if shutil.which("cargo-audit"):
-            # Не останавливает выпуск: список известного — в .cargo/audit.toml, посмотри глазами.
-            subprocess.run(["cargo", "audit", "-q"], cwd=ROOT)
+    audit_windows(workspace_features)
 
     # 6. Сборка с вшитыми репозиторием и ключом обновлений.
     env = dict(os.environ, RXVPN_UPDATE_REPO=REPO, RXVPN_UPDATE_PUBKEY=pub)
-    run(["cargo", "tauri", "build", "--no-bundle"], cwd=os.path.join(ROOT, "src-tauri"), env=env)
+    build_features = ["--features", "arch-v2"] if v2 else []
+    run(["cargo", "tauri", "build", "--no-bundle", *build_features], cwd=os.path.join(ROOT, "src-tauri"), env=env)
     built = os.path.join(ROOT, "target", "release", "rxvpn.exe")
     data = open(built, "rb").read()
     for must in (REPO.encode(), pub.encode(), f"rxvpn/{ver}".encode()):
         if must not in data:
             die(f"в собранном exe нет {must.decode()} — не та сборка")
     # 6½. Настоящее окно собранного exe отвечает — только потом пакуем и подписываем.
-    smoke(built, ver)
-    exe = os.path.join(DIST, "rxvpn", "rxvpn.exe")
-    shutil.copyfile(built, exe)
+    smoke(built, ver, arch_v2=v2)
+    if v2:
+        smoke(built, ver, blocked_profile=True, arch_v2=v2)
+    # 7–8. Временная выдача на том же томе, подпись и проверка перед заменой.
+    with tempfile.TemporaryDirectory(prefix=".rxvpn-release-", dir=DIST) as stage:
+        stage_release(built, ver, prev, key, pub, notes, stage)
     shutil.copyfile(readme, os.path.join(DIST, "README.txt"))
-
-    # 7. Архив.
+    exe = os.path.join(DIST, "rxvpn", "rxvpn.exe")
     zip_path = os.path.join(DIST, f"rxvpn-portable-{ver}.zip")
-    run([sys.executable, "dev/pack.py", "dist/rxvpn", zip_path], env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-
-    # 8. Манифест: подписать и проверить тем же кодом, что в rxvpn.
-    url = f"https://github.com/{REPO}/releases/download/v{ver}/rxvpn.exe"
-    out = run(["cargo", "run", "-q", "-p", "rxvpn-core", "--example", "sign", "--", "sign", key, exe, ver, url, notes], capture=True)
-    manifest = json.loads(out)
-    if manifest["notes"] != notes:
-        die("«что нового» в манифесте исказилось (кодировка консоли?)")
     man_path = os.path.join(DIST, "manifest.json")
-    with open(man_path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
-        f.write(out)
-    check = ["cargo", "run", "-q", "-p", "rxvpn-core", "--example", "verify_manifest", "--", man_path + ".tmp", exe, REPO, pub]
-    ok = run(check + [prev], capture=True)
-    if "OK" not in ok or "совпадает: true; размер совпадает: true" not in ok:
-        die(f"манифест не прошёл проверку с версии {prev}:\n{ok}")
-    back = subprocess.run(check + [ver], cwd=ROOT, text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE).stdout
-    if "не новее" not in back:
-        die(f"манифест принят на ту же версию {ver} — откат не запрещён:\n{back}")
-    os.replace(man_path + ".tmp", man_path)
 
     print(f"\nrxvpn {ver} (коммит {commit}) — готово. Обновление с {prev} принимается, на {ver} — отклоняется.\n")
     for name, path in [(f"rxvpn-portable-{ver}.zip", zip_path), ("rxvpn\\rxvpn.exe", exe), ("manifest.json", man_path)]:

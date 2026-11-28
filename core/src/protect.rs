@@ -17,6 +17,8 @@
 //!   * движок zapret ставится в копию сам (у него свои официальные хеши, zapret.rs).
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+mod webview;
 
 /// Папка копии внутри Program Files.
 pub const DIR_NAME: &str = "rxvpn";
@@ -37,6 +39,18 @@ pub fn protected_dir() -> Option<PathBuf> {
     crate::winsys::program_files().map(|p| p.join(DIR_NAME))
 }
 
+#[cfg(windows)]
+pub fn zapret_worker_dir() -> std::io::Result<PathBuf> {
+    crate::winsys::program_files()
+        .map(|dir| dir.join("rxvpn-Zapret-v2"))
+        .ok_or(std::io::ErrorKind::NotFound.into())
+}
+
+#[cfg(windows)]
+pub fn lock_zapret_worker_dir(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    webview::open_checked(path, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)", create)
+}
+
 /// Это и есть папка копии (сравнение после разрешения ссылок).
 pub fn is_protected(app_dir: &Path) -> bool {
     match (protected_dir().and_then(|p| std::fs::canonicalize(p).ok()), std::fs::canonicalize(app_dir)) {
@@ -45,11 +59,44 @@ pub fn is_protected(app_dir: &Path) -> bool {
     }
 }
 
-/// Второй профиль под защищённым системным родителем. Common Files получает
-/// ACL Program Files, включая чтение для изолированных процессов WebView2.
-/// Пути берём у Windows. Создание EBWebView проверяет сам браузер.
-pub fn fallback_webview_dir() -> Option<PathBuf> {
-    crate::winsys::common_program_files().map(|root| root.join(DIR_NAME).join("webview"))
+/// Pin the verified application-data directory while the elevated WebView is alive.
+pub fn admin_webview_root() -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        static ROOT: std::sync::OnceLock<(PathBuf, std::fs::File)> = std::sync::OnceLock::new();
+        if let Some((path, _)) = ROOT.get() {
+            return Ok(path.clone());
+        }
+        let parent = crate::winsys::program_data().ok_or(std::io::ErrorKind::NotFound)?;
+        let selected = select_webview_root(&parent)?;
+        let (path, _) = ROOT.get_or_init(|| selected);
+        Ok(path.clone())
+    }
+    #[cfg(not(windows))]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
+fn select_webview_root(parent: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let primary = parent.join("rxvpn-WebView2-Admin");
+    match webview::open(&primary) {
+        Ok(handle) => Ok((primary, handle)),
+        Err(primary_error) => {
+            let recovery = parent.join("rxvpn-WebView2-Admin-Recovery");
+            webview::open(&recovery).map(|handle| (recovery, handle)).map_err(|recovery_error| {
+                std::io::Error::new(
+                    recovery_error.kind(),
+                    format!("primary: {primary_error}; recovery: {recovery_error}"),
+                )
+            })
+        }
+    }
+}
+
+/// Read-only diagnostic of the WebView2 folder with the current process token.
+#[cfg(windows)]
+pub fn webview_folder_probe(path: &Path) -> (String, bool) {
+    webview::probe(path)
 }
 
 fn sha_file(p: &Path) -> Option<String> {
@@ -308,6 +355,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejected_admin_webview_root_uses_a_verified_recovery_root() {
+        if !crate::winsys::is_admin() {
+            return;
+        }
+        let root = tmp("webview-recovery");
+        let rejected = root.join("rxvpn-WebView2-Admin");
+        std::fs::create_dir(&rejected).unwrap();
+        let sentinel = rejected.join("keep");
+        std::fs::write(&sentinel, b"keep").unwrap();
+
+        let (recovered, handle) = select_webview_root(&root).unwrap();
+        assert_eq!(recovered, root.join("rxvpn-WebView2-Admin-Recovery"));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+        drop(handle);
+        let (reopened, handle) = select_webview_root(&root).unwrap();
+        assert_eq!(reopened, recovered);
+        drop(handle);
+
+        std::fs::remove_dir(recovered).unwrap();
+        std::fs::remove_file(sentinel).unwrap();
+        std::fs::remove_dir(rejected).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

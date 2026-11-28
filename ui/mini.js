@@ -6,6 +6,8 @@ const $ = (id) => document.getElementById(id);
 let V = null;          // состояние из Rust (View)
 let busy = false;      // ждём ответа на «Подключить / Отключить»
 let connecting = false; // именно подключаемся (для GIF-лавины)
+let connectionError = "";
+let connectStage = "";
 let connSince = null;
 let ping = null;
 
@@ -52,25 +54,28 @@ function render() {
   st.textContent = busy ? (connecting ? t("Подключаюсь…") : t("Подождите…"))
     : V.zapret_active ? t("Zapret работает")
     : V.connected ? t("Подключено")
-    : V.kill_on ? t("VPN упал")
+    : V.kill_on || V.proxy_blocked ? t("VPN упал")
     : V.paused ? t("Пауза")
     : t("Не подключено");
 
   const sel = V.servers.find((s) => s.id === V.selected);
-  const name = V.settings.zapret ? t("Zapret · без VPN") : V.auto ? t("⚡ Авто") : sel ? sel.name : t("Сервер не выбран");
+  const name = V.settings.zapret && !V.vpn_rules_in_zapret ? t("Zapret · без VPN") : V.auto ? t("⚡ Авто") : sel ? sel.name : t("Сервер не выбран");
   $("m-name").textContent = V.connected && V.active_name ? V.active_name : name;
   $("m-meta").textContent = V.settings.zapret ? "" : sel && !V.auto ? sel.summary : "";
 
   let sub;
-  if (busy) sub = t("Подождите немного");
+  if (busy) sub = (connecting && connectStage) || t("Подождите немного");
   else if (V.connected || V.zapret_active) sub = (ping ? t("{ms} мс", { ms: ping }) + " · " : "") + clock(Date.now() - connSince);
   else if (V.kill_on) sub = t("Kill switch: интернет закрыт, пока VPN не вернётся");
+  else if (V.proxy_blocked) sub = t("Системный прокси ждёт VPN. Переподключись или сними блокировку.");
   else if (V.paused) {
     sub = V.pause_until ? t("VPN включится сам в {time}", { time: hhmm(V.pause_until) }) : t("VPN выключен, пока не нажмёшь на гору");
     if (V.pause_zapret) sub += t(" · zapret работает");
   }
   else sub = V.servers.length || V.settings.zapret ? t("Нажми на гору, чтобы подключиться") : t("Добавь сервер в большом окне");
-  $("m-sub").textContent = sub;
+  $("m-sub").textContent = !V.kill_on && !V.proxy_blocked && connectionError || sub;
+  $("m-sub").title = connectionError;
+  $("m-sub").classList.toggle("pending", busy && connecting);
   $("m-speed").classList.toggle("idle", !V.connected);
   $("m-pause").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));
 
@@ -133,8 +138,13 @@ $("m-pause").onclick = async () => {
   render();
 };
 
+let viewRequest = 0;
 async function refresh() {
-  try { V = await invoke("get_view"); } catch { return; }
+  const request = ++viewRequest;
+  let view;
+  try { view = await invoke("get_view"); } catch { return; }
+  if (request !== viewRequest) return;
+  V = view;
   render();
 }
 
@@ -143,16 +153,27 @@ $("btn-connect").onclick = async () => {
   if (!isOn() && V.settings.zapret && !V.settings.zapret_strategy) return invoke("mini_mode", { mode: "zapret" });
   if (!isOn() && !V.servers.length && !V.settings.zapret) return invoke("show_main_window");
   connecting = !isOn();
+  ++viewRequest;
+  connectionError = "";
+  connectStage = "";
   busy = true;
   render();
-  try { V = await invoke(isOn() ? "disconnect" : "connect"); }
-  catch { await refresh(); invoke("show_main_window"); } // ошибку и подробности покажет большое окно
+  try {
+    V = await invoke(isOn() ? "disconnect" : "connect");
+    ++viewRequest;
+  }
+  catch (error) {
+    if (String(error) === "NEED_ADMIN") invoke("show_main_window");
+    else connectionError = String(error);
+    refresh();
+  }
   finally { busy = false; connecting = false; render(); }
 };
 $("m-open").onclick = () => invoke("show_main_window");
 $("m-server").onclick = () => invoke("show_main_window");
 
-listen("state-changed", () => refresh());
+listen("state-changed", () => { connectionError = ""; refresh(); });
+listen("connect-stage", ({ payload }) => { if (connecting) { connectStage = payload; render(); } });
 listen("stats", (e) => {
   const s = e.payload;
   $("m-down").textContent = fmtSpeed(s.down_speed || 0);

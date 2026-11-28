@@ -50,7 +50,7 @@ pub fn is_sidecar_link(link: &str) -> bool {
 
 /// Скачать архив sing-box (через `socks_port`, если VPN уже работает) и сверить хеш.
 pub async fn fetch_zip(socks_port: Option<u16>) -> Result<Vec<u8>, String> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(300)).https_only(true);
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(300)).https_only(true).no_proxy();
     if let Some(p) = socks_port {
         b = b.proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{p}")).map_err(|e| e.to_string())?);
     }

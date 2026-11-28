@@ -726,6 +726,8 @@ pub enum Upstream<'a> {
 /// Служебные порты запуска (все на 127.0.0.1).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RunOpts<'a> {
+    /// Route unmatched connections directly when zapret runs alongside VPN rules.
+    pub rules_only: bool,
     /// Счётчики трафика и результаты проверок: http://127.0.0.1:port/debug/vars
     pub metrics_port: Option<u16>,
     /// Служебный SOCKS-вход: всё, что через него, всегда идёт через VPN
@@ -741,6 +743,21 @@ pub struct RunOpts<'a> {
     /// списков): порт и пароль на этот запуск (логин "rxvpn") — чтобы чужие
     /// программы на компе не ходили через него мимо туннеля.
     pub direct: Option<(u16, &'a str)>,
+}
+
+pub fn has_vpn_rules(s: &Settings) -> bool {
+    s.rules.iter().any(|r| r.enabled && r.action == Action::Proxy && validate_rule(r).is_ok())
+        || real_lines(&s.proxy).next().is_some()
+        || (s.apps_mode == AppsMode::Only && !app_names(&s.apps_proxy).is_empty())
+        || site_rules(s).next().is_some()
+}
+
+pub fn validate_rules_only_dns(s: &Settings) -> Result<(), String> {
+    let remote = dns_host(&s.dns_remote);
+    if remote.is_none() || remote == dns_host(&s.dns_direct) {
+        return Err(trs!("Для выборочного VPN укажи DNS через VPN с адресом, отличным от прямого DNS.").into());
+    }
+    Ok(())
 }
 
 /// Куда отправить совпавший трафик.
@@ -1490,7 +1507,7 @@ pub fn build_run_config(up: &Upstream, s: &Settings, o: &RunOpts) -> Value {
         "outbounds": outs,
         "routing": routing
     });
-    cfg["dns"] = dns_section(s, &servers);
+    cfg["dns"] = dns_section(s, &servers, o.rules_only);
     // Сначала чистим чужое, потом добавляем свой анти-DPI: подобранный серверу
     // («Подобрать обход») или общий из настроек. defang место исходящих не меняет.
     defang(&mut cfg);
@@ -1596,7 +1613,7 @@ fn tun_inbound() -> Value {
 /// dns-internal: «DNS напрямую» идёт напрямую, «DNS через VPN» — через VPN.
 ///  - «Всё» и «Обход РФ»: по умолчанию DNS через VPN, напрямую — .ru и адреса серверов;
 ///  - «Только заблокированное»: наоборот, через VPN — только заблокированное.
-fn dns_section(s: &Settings, servers: &[&str]) -> Value {
+fn dns_section(s: &Settings, servers: &[&str], rules_only: bool) -> Value {
     let mut direct_domains: Vec<String> = Vec::new();
     let mut remote_domains: Vec<String> = Vec::new();
     let add = |list: &mut Vec<String>, d: String| {
@@ -1656,7 +1673,7 @@ fn dns_section(s: &Settings, servers: &[&str]) -> Value {
     // «Всё через Tor»: ни одно имя — местному DNS (кроме адресов VPN-серверов:
     // без них не подключиться); всё — через DNS VPN.
     let all_tor = s.tor_mode == TorMode::All;
-    if all_tor {
+    if all_tor || rules_only {
         let servers_only: Vec<String> = servers.iter().filter(|a| a.parse::<std::net::IpAddr>().is_err() && a.contains('.')).map(|a| format!("full:{a}")).collect();
         direct_domains.retain(|d| servers_only.contains(d));
     }
@@ -1675,7 +1692,7 @@ fn dns_section(s: &Settings, servers: &[&str]) -> Value {
     if !direct_domains.is_empty() {
         dns_servers.push(json!({ "address": s.dns_direct.trim(), "domains": direct_domains, "skipFallback": true }));
     }
-    if s.route == RouteMode::Blocked && !all_tor {
+    if s.route == RouteMode::Blocked && !all_tor && !rules_only {
         if !remote_domains.is_empty() {
             dns_servers.push(json!({ "address": s.dns_remote.trim(), "domains": remote_domains, "skipFallback": true }));
         }
@@ -1788,6 +1805,28 @@ fn routing(s: &Settings, px: &str, auto: bool, o: &RunOpts, sites: &[(&[String],
         None => {}
     }
     rules.push(put(json!({ "inboundTag": ["dns-internal"] }), To::Proxy, px));
+    if o.rules_only {
+        // Explicit VPN requirements outrank direct bypass rules in this mode.
+        for r in s.rules.iter().filter(|r| r.enabled && r.action != Action::Direct && validate_rule(r).is_ok()) {
+            rules.extend(build_rule(r, px));
+        }
+        if s.apps_mode == AppsMode::Only {
+            let names = app_names(&s.apps_proxy);
+            if !names.is_empty() {
+                rules.push(put(json!({ "process": names }), To::Proxy, px));
+            }
+        }
+        for (lines, tag, bal) in sites {
+            for mut rule in rules_for(lines, To::Proxy, tag) {
+                if *bal {
+                    rule.as_object_mut().unwrap().remove("outboundTag");
+                    rule["balancerTag"] = json!(tag);
+                }
+                rules.push(rule);
+            }
+        }
+        rules.extend(rules_for(&s.proxy, To::Proxy, px));
+    }
     // Отдельного правила «адреса серверов — напрямую» нет: свои соединения Xray
     // в TUN и так идут мимо туннеля (autoOutboundsInterface), а такое правило
     // позволило бы подписке вывести из туннеля любой IP, назвав его сервером.
@@ -1827,7 +1866,7 @@ fn routing(s: &Settings, px: &str, auto: bool, o: &RunOpts, sites: &[(&[String],
     }
 
     // 3½. Правила из редактора — самые главные после служебных.
-    for r in s.rules.iter().filter(|r| r.enabled && validate_rule(r).is_ok()) {
+    for r in s.rules.iter().filter(|r| r.enabled && (!o.rules_only || r.action == Action::Direct) && validate_rule(r).is_ok()) {
         rules.extend(build_rule(r, px));
     }
 
@@ -1839,17 +1878,18 @@ fn routing(s: &Settings, px: &str, auto: bool, o: &RunOpts, sites: &[(&[String],
                 rules.push(put(json!({ "process": names }), To::Direct, px));
             }
         }
-        AppsMode::Only => {
+        AppsMode::Only if !o.rules_only => {
             let names = app_names(&s.apps_proxy);
             if !names.is_empty() {
                 rules.push(put(json!({ "process": names }), To::Proxy, px));
             }
         }
+        AppsMode::Only => {}
     }
 
     // 4½. Сайт → свой сервер. Раньше «Своих сайтов» и всех режимов: человек
     //     выбрал сервер для этих сайтов явно — это главнее «напрямую» и «.ru».
-    for (lines, tag, bal) in sites {
+    for (lines, tag, bal) in sites.iter().filter(|_| !o.rules_only) {
         for mut r in rules_for(lines, To::Proxy, tag) {
             if *bal {
                 if let Some(m) = r.as_object_mut() {
@@ -1863,7 +1903,9 @@ fn routing(s: &Settings, px: &str, auto: bool, o: &RunOpts, sites: &[(&[String],
 
     // 5. Свои сайты. Раньше встроенного «Обхода РФ», поэтому
     //    «всегда через VPN» перебивает .ru, а «напрямую» работает в любом режиме.
-    rules.extend(rules_for(&s.proxy, To::Proxy, px));
+    if !o.rules_only {
+        rules.extend(rules_for(&s.proxy, To::Proxy, px));
+    }
     rules.extend(rules_for(&s.direct, To::Direct, px));
 
     // 6. Реклама. После своих списков: если блокировка сломала нужный сайт,
@@ -1903,7 +1945,7 @@ fn routing(s: &Settings, px: &str, auto: bool, o: &RunOpts, sites: &[(&[String],
     //    значит прочее напрямую. В «Авто» по умолчанию первый исходящий (node-0)
     //    может быть мёртвым, поэтому явно отправляем в балансировщик.
     let only_apps = s.apps_mode == AppsMode::Only && real_lines(&s.apps_proxy).next().is_some();
-    if mode == RouteMode::Blocked || only_apps {
+    if o.rules_only || mode == RouteMode::Blocked || only_apps {
         rules.push(put(json!({ "network": "tcp,udp" }), To::Direct, px));
     } else if auto {
         rules.push(put(json!({ "network": "tcp,udp" }), To::Proxy, px));
@@ -3044,5 +3086,32 @@ mod tests {
         for want in ["wg.example.com", "2001:db8::7"] {
             assert!(h.iter().any(|x| x == want), "{want} нет в {h:?}");
         }
+    }
+
+    #[test]
+    fn zapret_with_vpn_rules_preserves_auto_and_protects_before_direct() {
+        let mut s = Settings::default();
+        s.tun = true;
+        s.route = RouteMode::Global;
+        s.rules = vec![
+            Rule { apps: vec!["Claude.exe".into()], action: Action::Direct, ..Default::default() },
+            Rule { apps: vec!["Claude.exe".into()], action: Action::Proxy, ..Default::default() },
+        ];
+        s.proxy = vec!["chatgpt.com".into()];
+        assert!(has_vpn_rules(&s));
+        let nodes = [node(), node()];
+        let c = build_run_config(&Upstream::Auto { nodes: &nodes, prefer: 1 }, &s, &RunOpts {
+            rules_only: true, ..Default::default()
+        });
+        let rules = c["routing"]["rules"].as_array().unwrap();
+        let matched = rules.iter().filter(|r| r["process"].as_array().is_some()).collect::<Vec<_>>();
+        assert_eq!(matched[0]["outboundTag"], "node-1");
+        assert_eq!(matched[1]["outboundTag"], "direct");
+        assert!(rules.iter().any(|r| r["domain"] == json!(["domain:chatgpt.com"]) && r["outboundTag"] == "node-1"));
+        assert_eq!(rules.last().unwrap()["outboundTag"], "direct");
+        assert!(c["observatory"].is_object());
+        assert!(validate_rules_only_dns(&s).is_ok());
+        s.dns_remote = s.dns_direct.clone();
+        assert!(validate_rules_only_dns(&s).is_err());
     }
 }

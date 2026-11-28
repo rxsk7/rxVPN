@@ -178,13 +178,19 @@ pub(crate) async fn problem_report(st: State<'_, AppState>, error: Option<String
     };
     let mut secrets = secrets;
     secrets.add_env_user();
+    let mut state = state_lines(&st);
+    let startup = st.webview_startup.lock().unwrap();
+    if !startup.is_empty() {
+        state.push(("WebView2".into(), format!("\n{}", startup.join("\n"))));
+    }
+    drop(startup);
     let input = report::Input {
         app_version: env!("CARGO_PKG_VERSION").into(),
         xray_version,
         windows,
         admin: winsys::is_admin(),
         portable: st.paths.portable,
-        state: state_lines(&st),
+        state,
         routes: routes_v,
         checks: st.checks.lock().unwrap().clone(),
         log: st.log_buf.lock().unwrap().iter().cloned().collect(),

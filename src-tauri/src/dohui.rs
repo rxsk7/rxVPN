@@ -11,6 +11,26 @@ use rxvpn_core::{tr, trs};
 use super::*;
 use rxvpn_core::{doh, sysdns};
 
+#[cfg(all(windows, feature = "arch-v2"))]
+use crate::zapret_worker::DnsAction;
+
+#[cfg(all(windows, feature = "arch-v2"))]
+async fn worker_dns(app: &AppHandle, action: DnsAction, prompt: bool) -> Res<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let existing = st.zapret_worker.lock().unwrap().clone();
+        let client = if prompt {
+            zapret_worker_client(&st)?
+        } else {
+            existing.ok_or_else(|| NEED_ADMIN.to_string())?
+        };
+        zapret_worker::dns(&client, action)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Сколько ждём, пока zapret поднимется снова (подбор, перезапуск), прежде чем вернуть DNS.
 const IDLE_GRACE: Duration = Duration::from_secs(20);
 /// Не включилось — столько не пробуем снова (ошибка уже сказана).
@@ -20,6 +40,7 @@ pub(crate) struct DohRun {
     run: doh::Running,
     label: String,
     /// Номера карт, где DNS наш (для «появилась новая карта»).
+    #[cfg(not(all(windows, feature = "arch-v2")))]
     ifaces: Vec<u32>,
 }
 
@@ -124,7 +145,7 @@ pub(crate) async fn doh_sync(app: &AppHandle) {
 }
 
 async fn start(app: &AppHandle, st: &AppState) -> Res<DohRun> {
-    if !winsys::is_admin() {
+    if !ARCH_V2 && !winsys::is_admin() {
         return Err(trs!("нужны права администратора (как и для zapret)").into());
     }
     let (key, url) = {
@@ -135,32 +156,49 @@ async fn start(app: &AppHandle, st: &AppState) -> Res<DohRun> {
     // резолвить было бы некому, а «прежним DNS» записался бы наш 127.0.0.1.
     let data = st.paths.data.clone();
     if sysdns::pending(&data) {
-        let d = data.clone();
-        tauri::async_runtime::spawn_blocking(move || sysdns::restore(&d)).await.map_err(|e| e.to_string())??;
+        #[cfg(all(windows, feature = "arch-v2"))]
+        worker_dns(app, DnsAction::Restore, false).await?;
+        #[cfg(not(all(windows, feature = "arch-v2")))]
+        {
+            let d = data.clone();
+            tauri::async_runtime::spawn_blocking(move || sysdns::restore(&d)).await.map_err(|e| e.to_string())??;
+        }
     }
     let up = doh::upstream(&key, &url).await?;
     let label = doh::provider_label(&key, &url);
     let run = doh::start(doh::Config { upstream: up, listen: Vec::new(), extra_root_pem: None }).await?;
-    let v6 = run.has_v6();
-    let d = data.clone();
-    let saved = tauri::async_runtime::spawn_blocking(move || {
-        let t = sysdns::targets(rxvpn_core::xray::TUN_NAME, v6);
-        sysdns::apply(&d, t)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let names: Vec<String> = saved.ifaces.iter().map(|i| format!("«{}»", i.alias)).collect();
-    log(
-        app,
-        tr!("DNS без подмены: Windows спрашивает DNS у rxvpn (127.0.0.1{}), rxvpn — у {label} по HTTPS; карты: {}. Прежние DNS — запасными",
-            if v6 { ", ::1" } else { "" },
-            names.join(", ")
-        ),
-    );
-    Ok(DohRun { run, label, ifaces: saved.ifaces.iter().map(|i| i.index).collect() })
+    #[cfg(all(windows, feature = "arch-v2"))]
+    {
+        if !run.has_v6() {
+            return Err(trs!("DoH: не удалось запустить DNS на ::1").into());
+        }
+        worker_dns(app, DnsAction::Apply, false).await?;
+        log(app, tr!("DNS без подмены: Windows использует локальный DNS rxvpn, upstream — {label} по HTTPS"));
+        Ok(DohRun { run, label })
+    }
+    #[cfg(not(all(windows, feature = "arch-v2")))]
+    {
+        let v6 = run.has_v6();
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            let targets = sysdns::targets(rxvpn_core::xray::TUN_NAME, v6);
+            sysdns::apply(&data, targets)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let names: Vec<String> = saved.ifaces.iter().map(|i| format!("«{}»", i.alias)).collect();
+        log(
+            app,
+            tr!("DNS без подмены: Windows спрашивает DNS у rxvpn (127.0.0.1{}), rxvpn — у {label} по HTTPS; карты: {}. Прежние DNS — запасными",
+                if v6 { ", ::1" } else { "" },
+                names.join(", ")
+            ),
+        );
+        Ok(DohRun { run, label, ifaces: saved.ifaces.iter().map(|i| i.index).collect() })
+    }
 }
 
 /// Подключилась новая карта (кабель вместо Wi-Fi) — и ей наш DNS.
+#[cfg(not(all(windows, feature = "arch-v2")))]
 async fn new_ifaces(app: &AppHandle, st: &AppState, r: &mut DohRun) {
     let v6 = r.run.has_v6();
     let known = r.ifaces.clone();
@@ -188,10 +226,29 @@ async fn new_ifaces(app: &AppHandle, st: &AppState, r: &mut DohRun) {
     }
 }
 
+#[cfg(all(windows, feature = "arch-v2"))]
+async fn new_ifaces(app: &AppHandle, st: &AppState, _: &mut DohRun) {
+    if let Err(e) = worker_dns(app, DnsAction::Refresh, false).await {
+        if !st.doh_stuck.swap(true, Ordering::SeqCst) {
+            log(app, tr!("DNS без подмены: {e}"));
+            changed(app);
+        }
+    } else {
+        if st.doh_stuck.swap(false, Ordering::SeqCst) {
+            changed(app);
+        }
+    }
+}
+
 async fn stop_locked(app: &AppHandle, st: &AppState, slot: &mut Option<DohRun>, why: &str) {
     // Сначала вернуть DNS, потом гасить сервер: иначе на секунду первым был бы мёртвый 127.0.0.1.
-    let data = st.paths.data.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || sysdns::restore(&data)).await.map_err(|e| e.to_string()).and_then(|r| r);
+    #[cfg(all(windows, feature = "arch-v2"))]
+    let r = worker_dns(app, DnsAction::Restore, false).await;
+    #[cfg(not(all(windows, feature = "arch-v2")))]
+    let r = {
+        let data = st.paths.data.clone();
+        tauri::async_runtime::spawn_blocking(move || sysdns::restore(&data)).await.map_err(|e| e.to_string()).and_then(|r| r)
+    };
     match r {
         Ok(()) => {
             st.doh_stuck.store(false, Ordering::SeqCst);
@@ -200,9 +257,14 @@ async fn stop_locked(app: &AppHandle, st: &AppState, slot: &mut Option<DohRun>, 
             }
         }
         Err(e) => {
-            st.doh_stuck.store(true, Ordering::SeqCst);
-            log(app, tr!("DNS без подмены: {e}"));
-            notify(app, trs!("DNS Windows не вернулся"), trs!("Открой rxvpn → «Всё ли в порядке» → «Вернуть DNS»"));
+            if !st.doh_stuck.swap(true, Ordering::SeqCst) || !ARCH_V2 {
+                log(app, tr!("DNS без подмены: {e}"));
+                notify(app, trs!("DNS Windows не вернулся"), trs!("Открой rxvpn → «Всё ли в порядке» → «Вернуть DNS»"));
+            }
+            if ARCH_V2 {
+                changed(app);
+                return;
+            }
         }
     }
     *slot = None;
@@ -221,7 +283,7 @@ pub(crate) async fn doh_stop_now(app: &AppHandle, why: &str) {
 
 /// Выход и паника: только вернуть DNS, синхронно (сервер умрёт с процессом).
 pub(crate) fn doh_restore_blocking(data: &std::path::Path) {
-    if sysdns::pending(data) {
+    if !ARCH_V2 && sysdns::pending(data) {
         let _ = sysdns::restore(data);
     }
 }
@@ -244,7 +306,11 @@ pub(crate) fn spawn_doh_watch(app: AppHandle) {
                 }
                 Err(e) => {
                     st.doh_stuck.store(true, Ordering::SeqCst);
-                    log(&app, tr!("DNS Windows остался на rxvpn после прошлого запуска ({e}). Интернет работает через прежние DNS (запасные), но лучше вернуть: «Всё ли в порядке» → «Вернуть DNS»"));
+                    if ARCH_V2 {
+                        log(&app, tr!("DNS Windows остался на rxvpn после прошлого запуска ({e}). Открой «Всё ли в порядке» → «Вернуть DNS»"));
+                    } else {
+                        log(&app, tr!("DNS Windows остался на rxvpn после прошлого запуска ({e}). Интернет работает через прежние DNS (запасные), но лучше вернуть: «Всё ли в порядке» → «Вернуть DNS»"));
+                    }
                 }
             }
             changed(&app);
@@ -291,18 +357,33 @@ pub(crate) async fn doh_set(app: AppHandle, st: State<'_, AppState>, on: bool, p
 /// «Вернуть DNS» после сбоя (нужны права администратора).
 #[tauri::command]
 pub(crate) async fn doh_restore(app: AppHandle, st: State<'_, AppState>) -> Res<View> {
-    if !winsys::is_admin() {
-        return Err(NEED_ADMIN.into());
+    #[cfg(all(windows, feature = "arch-v2"))]
+    {
+        let mut slot = st.doh.lock().await;
+        if slot.is_some() {
+            st.store.lock().unwrap().settings.doh_sys = false;
+            persist(&st);
+        }
+        if slot.is_some() || sysdns::pending(&st.paths.data) {
+            worker_dns(&app, DnsAction::Restore, true).await?;
+        }
+        *slot = None;
+        *st.doh_info.lock().unwrap() = None;
     }
-    // Работает и сейчас — «Вернуть» значит «выключить»: иначе через 3 с поставился бы снова.
-    let running_now = st.doh.lock().await.is_some();
-    if running_now {
-        st.store.lock().unwrap().settings.doh_sys = false;
-        persist(&st);
+    #[cfg(not(all(windows, feature = "arch-v2")))]
+    {
+        if !winsys::is_admin() {
+            return Err(NEED_ADMIN.into());
+        }
+        // При действующем DoH восстановление также выключает его.
+        if st.doh.lock().await.is_some() {
+            st.store.lock().unwrap().settings.doh_sys = false;
+            persist(&st);
+        }
+        doh_stop_now(&app, trs!("вернуть DNS")).await;
+        let data = st.paths.data.clone();
+        tauri::async_runtime::spawn_blocking(move || sysdns::restore(&data)).await.map_err(|e| e.to_string())??;
     }
-    doh_stop_now(&app, trs!("вернуть DNS")).await;
-    let data = st.paths.data.clone();
-    tauri::async_runtime::spawn_blocking(move || sysdns::restore(&data)).await.map_err(|e| e.to_string())??;
     st.doh_stuck.store(false, Ordering::SeqCst);
     log(&app, trs!("DNS Windows вернул как было"));
     Ok(view(&st))

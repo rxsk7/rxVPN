@@ -174,6 +174,25 @@ impl KillSwitch {
     pub fn apps(&self) -> &[PathBuf] {
         &self.apps
     }
+
+    /// Replace the allowlist atomically. The old handle must close without
+    /// deleting the newly installed filters, which use the same keys.
+    pub fn replace_apps(&mut self, apps: &[&Path]) -> Result<(), String> {
+        if self.apps.iter().map(PathBuf::as_path).eq(apps.iter().copied()) {
+            return Ok(());
+        }
+        let next = Self::enable(apps)?;
+        std::mem::replace(self, next).keep_filters();
+        Ok(())
+    }
+
+    pub fn keep_filters(self) {
+        #[cfg(windows)]
+        {
+            let mut old = self;
+            old.inner.clear_on_drop = false;
+        }
+    }
 }
 
 /// LUID сетевого адаптера по имени подключения («rxvpn» у нашего TUN). None — такого нет.
@@ -227,16 +246,31 @@ mod imp {
     }
 
     /// Убрать все наши фильтры и полку. Чего нет — пропускаем. Внутри транзакции.
-    fn wipe(h: HANDLE) {
-        for i in 0..super::KEYS {
-            unsafe { FwpmFilterDeleteByKey0(h, &filter_key(i)) };
+    fn remove_filter(h: HANDLE, key: u32) -> Result<(), String> {
+        let code = unsafe { FwpmFilterDeleteByKey0(h, &filter_key(key)) };
+        if code == windows_sys::Win32::Foundation::FWP_E_FILTER_NOT_FOUND as u32 {
+            return Ok(());
         }
-        unsafe { FwpmSubLayerDeleteByKey0(h, &SUBLAYER) };
+        check(trs!("применение фильтров"), code)
+    }
+
+    fn wipe(h: HANDLE) -> Result<(), String> {
+        for i in 0..super::KEYS {
+            remove_filter(h, i)?;
+        }
+        let code = unsafe { FwpmSubLayerDeleteByKey0(h, &SUBLAYER) };
+        if code == windows_sys::Win32::Foundation::FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            return Ok(());
+        }
+        check(trs!("своя полка фильтров"), code)
     }
 
     fn wipe_committed(h: HANDLE) -> Result<(), String> {
         check(trs!("транзакция"), unsafe { FwpmTransactionBegin0(h, 0) })?;
-        wipe(h);
+        if let Err(error) = wipe(h) {
+            unsafe { FwpmTransactionAbort0(h) };
+            return Err(error);
+        }
         check(trs!("применение фильтров"), unsafe { FwpmTransactionCommit0(h) })
     }
 
@@ -355,6 +389,7 @@ mod imp {
 
     pub(super) struct Engine {
         h: HANDLE,
+        pub(super) clear_on_drop: bool,
         /// Следующий свободный ключ постоянных фильтров.
         next: u32,
     }
@@ -371,9 +406,8 @@ mod imp {
                 unsafe { FwpmEngineClose0(h) };
                 return Err(err);
             }
-            wipe(h);
-            let mut e = Engine { h, next: 0 };
-            let r = e.install(apps).and_then(|()| check(trs!("применение фильтров"), unsafe { FwpmTransactionCommit0(h) }));
+            let mut e = Engine { h, next: 0, clear_on_drop: true };
+            let r = wipe(h).and_then(|()| e.install(apps)).and_then(|()| check(trs!("применение фильтров"), unsafe { FwpmTransactionCommit0(h) }));
             if let Err(err) = r {
                 unsafe { FwpmTransactionAbort0(h) };
                 unsafe { FwpmEngineClose0(h) };
@@ -499,7 +533,7 @@ mod imp {
                 for (i, layer) in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6].into_iter().enumerate() {
                     let key = super::KEY_TUN + i as u32;
                     // Разрешения для прошлого адаптера может и не быть — не ошибка.
-                    unsafe { FwpmFilterDeleteByKey0(self.h, &filter_key(key)) };
+                    remove_filter(self.h, key)?;
                     self.add(key, layer, W_TUN, FWP_ACTION_PERMIT, &mut [Cond {
                         field: FWPM_CONDITION_IP_LOCAL_INTERFACE,
                         mt: FWP_MATCH_EQUAL,
@@ -526,7 +560,7 @@ mod imp {
             let mut blob = FWP_BYTE_BLOB { size: (sys.len() * 2) as u32, data: sys.as_mut_ptr() as *mut u8 };
             let res = (|| {
                 for i in 0..4 {
-                    unsafe { FwpmFilterDeleteByKey0(self.h, &filter_key(super::KEY_REINJECT + i)) };
+                    remove_filter(self.h, super::KEY_REINJECT + i)?;
                 }
                 let Some(r) = r else { return Ok(()) };
                 let mut key = super::KEY_REINJECT;
@@ -562,7 +596,9 @@ mod imp {
         fn drop(&mut self) {
             // Фильтры статические — сами не уйдут: снимаем явно. Не снялись (быть не должно) —
             // их уберёт следующий запуск rxvpn или перезагрузка.
-            let _ = wipe_committed(self.h);
+            if self.clear_on_drop {
+                let _ = wipe_committed(self.h);
+            }
             unsafe { FwpmEngineClose0(self.h) };
         }
     }

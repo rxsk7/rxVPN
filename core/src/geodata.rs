@@ -165,7 +165,7 @@ pub fn stale(core_dir: &Path, days: u32) -> bool {
 /// Скачать свежие списки и вырезать нужное. `proxy` — "socks5h://127.0.0.1:port",
 /// чтобы качать через VPN (GitHub бывает недоступен напрямую).
 pub async fn update(core_dir: &Path, proxy: Option<&str>) -> Result<ListsInfo, String> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(600)).https_only(true);
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(600)).https_only(true).no_proxy();
     if let Some(p) = proxy {
         b = b.proxy(reqwest::Proxy::all(p).map_err(|e| e.to_string())?);
     }

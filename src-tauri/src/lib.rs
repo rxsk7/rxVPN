@@ -9,6 +9,15 @@ mod feedback;
 mod updui;
 mod vpsui;
 mod warpui;
+mod webviewdiag;
+#[cfg(all(windows, feature = "arch-v2"))]
+mod tun_worker;
+#[cfg(all(windows, feature = "arch-v2"))]
+mod zapret_worker;
+#[cfg(all(windows, feature = "arch-v2"))]
+mod worker_service;
+
+const ARCH_V2: bool = cfg!(all(windows, feature = "arch-v2"));
 
 use rxvpn_core::{tr, trs};
 use std::collections::HashMap;
@@ -101,7 +110,7 @@ struct AppState {
     pause: Mutex<Option<pauseui::Pause>>,
     pause_gen: AtomicU64,
     store: Mutex<Store>,
-    proc: Mutex<Option<XrayProcess>>,
+    proc: Mutex<Option<VpnProcess>>,
     /// Счётчик запусков. Нужен, чтобы отличить "мы сами остановили ядро"
     /// от "ядро упало": при падении номер не меняется. По нему же
     /// останавливаются фоновые задачи прошлого подключения.
@@ -117,6 +126,7 @@ struct AppState {
     last_test: Mutex<HashMap<String, u64>>,
     /// Текущее подключение идёт через TUN.
     tun_active: AtomicBool,
+    rules_only: AtomicBool,
     /// Идёт «Проверить все».
     testing: AtomicBool,
     /// Идёт «Проверить скорость всех» и её «Стоп».
@@ -135,8 +145,11 @@ struct AppState {
     /// Последние строки лога: окно забирает их при загрузке, иначе то, что
     /// случилось до него (например, ошибка автоподключения), потеряется.
     log_buf: Mutex<std::collections::VecDeque<String>>,
+    webview_startup: Mutex<Vec<String>>,
     /// Zapret (режим «без VPN»): запущенный winws и счётчик запусков (как `gen`).
     zapret: Mutex<Option<ZapretRun>>,
+    #[cfg(all(windows, feature = "arch-v2"))]
+    zapret_worker: Mutex<Option<zapret_worker::Client>>,
     zgen: AtomicU64,
     /// Гибрид работает: как запущен winws рядом с VPN (для перезапуска и подбора).
     hybrid: Mutex<Option<zapret::Hybrid>>,
@@ -159,6 +172,7 @@ struct AppState {
     zapret_broken: AtomicBool,
     /// Kill switch (режим «Все программы»): фильтры WFP держатся, пока он здесь (core/src/killswitch.rs).
     kill: Mutex<Option<rxvpn_core::killswitch::KillSwitch>>,
+    remote_kill: AtomicBool,
     /// Запасные протоколы того же сервера, уже пробованные после сбоя (сброс — reset_auto).
     fallback_tried: Mutex<std::collections::HashSet<String>>,
     /// Трафик по программам: сессия ETW, пока открыто окно (app_traffic / app_traffic_stop).
@@ -248,7 +262,7 @@ struct ShieldItem {
 /// Что защищено прямо сейчас — честно, по состоянию программы, без догадок. Только пока
 /// VPN подключён: без него защищать нечего (про закрытый kill switch'ем интернет говорит
 /// сама главная).
-fn shield(s: &Settings, connected: bool, tun: bool, kill_on: bool, dns_leak: bool, v6_off: bool) -> Vec<ShieldItem> {
+fn shield(s: &Settings, connected: bool, tun: bool, rules_only: bool, kill_on: bool, dns_leak: bool, v6_off: bool) -> Vec<ShieldItem> {
     let mut v = Vec::new();
     if !connected {
         return v;
@@ -257,6 +271,7 @@ fn shield(s: &Settings, connected: bool, tun: bool, kill_on: bool, dns_leak: boo
     if tun {
         // Что именно идёт через VPN, решает маршрут: «Все программы» — это про программы, а не про сайты.
         match s.route {
+            _ if rules_only => add("ok", trs!("Через VPN — по правилам"), trs!("VPN подключён для выбранных сайтов и программ, остальной трафик идёт напрямую")),
             RouteMode::Global => add("ok", trs!("Всё через VPN"), trs!("Маршрут «Всё»: через VPN идут все программы, игры и службы Windows, на любые сайты")),
             RouteMode::BypassRu => add("ok", trs!("Всё через VPN, кроме РФ"), trs!("Маршрут «Обход РФ»: все программы, игры и службы Windows идут через VPN, а российские сайты — напрямую, с твоим IP")),
             RouteMode::Blocked => add("warn", trs!("Через VPN — только заблокированное"), trs!("Маршрут «Только блок.»: через VPN идут только сайты, заблокированные в РФ, — из любых программ. Всё остальное — напрямую, с твоим IP")),
@@ -335,6 +350,8 @@ struct View {
     active_id: Option<String>,
     active_name: Option<String>,
     tun_active: bool,
+    rules_only: bool,
+    vpn_rules_in_zapret: bool,
     is_admin: bool,
     testing: bool,
     /// Идёт «Проверить скорость всех».
@@ -349,6 +366,7 @@ struct View {
     portable: bool,
     /// Можно ли просить права администратора (Windows; с правами работает защищённая копия).
     admin_ok: bool,
+    worker_elevation: bool,
     /// Работает zapret (режим «без VPN») и с какой стратегией.
     zapret_active: bool,
     zapret_name: Option<String>,
@@ -370,6 +388,7 @@ struct View {
     is_windows: bool,
     /// Kill switch включён: без VPN интернет закрыт (кроме локальной сети).
     kill_on: bool,
+    proxy_blocked: bool,
     /// Что сейчас защищено — строка значков на главной (пусто — не подключено).
     shield: Vec<ShieldItem>,
     /// Есть версия новее (проверенная) — плашка на главной.
@@ -419,6 +438,30 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+enum VpnProcess {
+    Local(XrayProcess),
+    #[cfg(all(windows, feature = "arch-v2"))]
+    Tun(zapret_worker::RemoteRun),
+}
+
+impl VpnProcess {
+    fn is_running(&mut self) -> bool {
+        match self {
+            Self::Local(p) => p.is_running(),
+            #[cfg(all(windows, feature = "arch-v2"))]
+            Self::Tun(p) => p.is_running(),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Self::Local(p) => p.stop(),
+            #[cfg(all(windows, feature = "arch-v2"))]
+            Self::Tun(p) => p.stop(),
+        }
+    }
 }
 
 fn is_connected(st: &AppState) -> bool {
@@ -552,6 +595,7 @@ fn probe_proxy(st: &AppState) -> Option<u16> {
 
 fn view(st: &AppState) -> View {
     let connected = is_connected(st);
+    let proxy_blocked = ARCH_V2 && !connected && owns_system_proxy(st);
     let zapret_name = zapret_running_name(st);
     let hybrid = st.hybrid.lock().unwrap().is_some(); // до замка store: по одному замку за раз
     let tg = tg_view(st); // он сам берёт замок store — до нашего
@@ -593,8 +637,9 @@ fn view(st: &AppState) -> View {
     // Замок kill берём один раз и отпускаем до сборки View: временные значения внутри
     // литерала структуры живут до его конца, второй lock() там же — взаимная блокировка
     // (окно навсегда застывало пустым: get_view не отвечал).
-    let kill_on = st.kill.lock().unwrap().is_some();
+    let kill_on = kill_is_active(st);
     let tun_now = st.tun_active.load(Ordering::SeqCst);
+    let rules_only = connected && st.rules_only.load(Ordering::SeqCst);
     let dns_leak = st.dns_leak.load(Ordering::SeqCst);
     let paused = pauseui::current(st);
     View {
@@ -625,6 +670,8 @@ fn view(st: &AppState) -> View {
         active_id: active.as_ref().map(|a| a.0.clone()),
         active_name: active.map(|a| a.1),
         tun_active: connected && st.tun_active.load(Ordering::SeqCst),
+        rules_only,
+        vpn_rules_in_zapret: ARCH_V2 && s.settings.zapret && rxvpn_core::xray::has_vpn_rules(&s.settings),
         is_admin: winsys::is_admin(),
         testing: st.testing.load(Ordering::SeqCst),
         speed_all: st.speed_all_busy.load(Ordering::SeqCst),
@@ -635,7 +682,8 @@ fn view(st: &AppState) -> View {
         core_dir: st.paths.core.display().to_string(),
         data_dir: st.paths.data.display().to_string(),
         portable: st.paths.portable,
-        admin_ok: cfg!(windows),
+        admin_ok: cfg!(windows) && !ARCH_V2,
+        worker_elevation: ARCH_V2,
         zapret_active: zapret_name.is_some() && !(connected && hybrid) && paused.is_none(),
         pause_zapret: paused.is_some() && zapret_name.is_some(),
         hybrid_active: connected && zapret_name.is_some() && hybrid,
@@ -643,7 +691,8 @@ fn view(st: &AppState) -> View {
         zapret_testing: st.ztesting.load(Ordering::SeqCst),
         is_windows: cfg!(windows),
         kill_on,
-        shield: shield(&s.settings, connected, tun_now, kill_on, dns_leak, st.ipv6_off.load(Ordering::SeqCst)),
+        proxy_blocked,
+        shield: shield(&s.settings, connected, tun_now, rules_only, kill_on, dns_leak, st.ipv6_off.load(Ordering::SeqCst)),
         update: updui::found(),
         paused: paused.is_some(),
         pause_until: paused.and_then(|p| p.until),
@@ -668,11 +717,29 @@ fn stop_core(st: &AppState) {
     stop_core_ex(st, false);
 }
 
+fn owns_system_proxy(st: &AppState) -> bool {
+    let ours = st.proxy_set.lock().unwrap();
+    ours.as_deref().is_some_and(|address| sysproxy::current().as_deref() == Some(address))
+}
+
+fn release_system_proxy(st: &AppState) -> std::io::Result<()> {
+    let mut ours = st.proxy_set.lock().unwrap();
+    if let Some(address) = ours.as_deref() {
+        if ARCH_V2 {
+            sysproxy::release_guard(address)?;
+        } else {
+            sysproxy::disable_if_current(address)?;
+        }
+    }
+    *ours = None;
+    Ok(())
+}
+
 /// Системный прокси, оставленный на время перезапуска ядра (смена сервера, «Авто»,
 /// настройки). Раньше прокси снимался на эти секунды, и браузер ходил напрямую — с
 /// настоящим IP. Теперь он смотрит на закрытый локальный порт и ждёт. Перезапуск не
-/// удался (Drop, пока не `keep`) — прокси снимаем: rxvpn показывает «отключено», и
-/// интернет без VPN в этот момент — уже не сюрприз.
+/// удался — в v1 прокси снимается, а в v2 остаётся включённым до следующего
+/// подключения или ручного снятия.
 struct ProxyHold<'a> {
     st: &'a AppState,
     armed: bool,
@@ -687,14 +754,10 @@ impl ProxyHold<'_> {
 
 impl Drop for ProxyHold<'_> {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed || ARCH_V2 {
             return;
         }
-        if let Some(addr) = self.st.proxy_set.lock().unwrap().take() {
-            if sysproxy::current().as_deref() == Some(addr.as_str()) {
-                let _ = sysproxy::disable();
-            }
-        }
+        let _ = release_system_proxy(self.st);
     }
 }
 
@@ -709,17 +772,11 @@ fn stop_core_ex(st: &AppState, keep_proxy: bool) {
     *st.active_tag.lock().unwrap() = None;
     st.ping.store(0, Ordering::SeqCst);
     st.tun_active.store(false, Ordering::SeqCst);
+    st.rules_only.store(false, Ordering::SeqCst);
     if keep_proxy {
         return;
     }
-    let addr = st.proxy_set.lock().unwrap().take();
-    if let Some(addr) = addr {
-        // Выключаем, только если там всё ещё наш адрес — вдруг человек
-        // уже включил другой VPN.
-        if sysproxy::current().as_deref() == Some(addr.as_str()) {
-            let _ = sysproxy::disable();
-        }
-    }
+    let _ = release_system_proxy(st);
 }
 
 /// Горячая клавиша «Подключить / Отключить»: снять прошлую, поставить из настроек (пусто — нет).
@@ -769,7 +826,28 @@ fn spawn_app_watch(app: AppHandle) {
 }
 
 /// Снять kill switch (интернет снова без ограничений). Не был включён — ничего.
+fn kill_is_active(st: &AppState) -> bool {
+    st.remote_kill.load(Ordering::SeqCst) || st.kill.lock().unwrap().is_some()
+}
+
+#[cfg(all(windows, feature = "arch-v2"))]
+fn remote_kill_off(st: &AppState) -> Res<bool> {
+    if !st.remote_kill.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let client = zapret_worker_client(st)?;
+    zapret_worker::tun_release(&client)?;
+    st.remote_kill.store(false, Ordering::SeqCst);
+    Ok(true)
+}
+
 fn kill_off(app: &AppHandle, st: &AppState, why: &str) {
+    #[cfg(all(windows, feature = "arch-v2"))]
+    match remote_kill_off(st) {
+        Ok(true) => log(app, tr!("kill switch выключен: {why}")),
+        Ok(false) => {}
+        Err(e) => log(app, tr!("Kill switch не снят: {e}")),
+    }
     if st.kill.lock().unwrap().take().is_some() {
         log(app, tr!("kill switch выключен: {why}"));
     }
@@ -784,6 +862,9 @@ fn kill_adopt(app: &AppHandle) {
         return;
     }
     let st = app.state::<AppState>();
+    if ARCH_V2 {
+        st.remote_kill.store(true, Ordering::SeqCst);
+    }
     if !winsys::is_admin() {
         notify(app, trs!("rxvpn: интернет закрыт"), trs!("Прошлый rxvpn закрылся с ошибкой, kill switch держит интернет закрытым. Запусти rxvpn от администратора или перезагрузи компьютер."));
         return;
@@ -851,29 +932,20 @@ fn kill_reinject_sync(app: &AppHandle, st: &AppState) {
 /// «Авто») и пустить через него новый адаптер туннеля, как только тот появится.
 /// С гибридом «Через zapret, мимо VPN» — плюс узкое разрешение для пакетов, которые winws
 /// отправил заново (`kill_reinject_sync`).
-fn kill_arm(app: &AppHandle, st: &AppState, gen: u64) {
-    {
-        let mut k = st.kill.lock().unwrap();
-        if k.is_none() {
-            let xray = runner::xray_path(&st.paths.core);
-            let me = match std::env::current_exe() {
-                Ok(p) => p,
-                Err(e) => return log(app, tr!("kill switch не включился: {e}")),
-            };
-            match rxvpn_core::killswitch::KillSwitch::enable(&[xray.as_path(), me.as_path()]) {
-                Ok(ks) => {
-                    *k = Some(ks);
-                    log(app, trs!("kill switch включён: без VPN программы в интернет не выйдут (локальная сеть — можно)"));
-                }
-                Err(e) => {
-                    drop(k);
-                    log(app, tr!("kill switch не включился: {e} — VPN работает без него"));
-                    let _ = app.emit("error-toast", tr!("Kill switch не включился: {e}. VPN работает без него"));
-                    return;
-                }
-            }
-        }
+fn kill_enable(app: &AppHandle, st: &AppState) -> Res<()> {
+    let mut kill = st.kill.lock().unwrap();
+    if kill.is_none() {
+        let xray = runner::xray_path(&st.paths.core);
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let protection = rxvpn_core::killswitch::KillSwitch::enable(&[xray.as_path(), me.as_path()])
+            .map_err(|e| tr!("Kill switch не включился, запуск TUN отменён: {e}"))?;
+        *kill = Some(protection);
+        log(app, trs!("kill switch включён: без VPN программы в интернет не выйдут (локальная сеть — можно)"));
     }
+    Ok(())
+}
+
+fn kill_arm(app: &AppHandle, st: &AppState, gen: u64) {
     kill_reinject_sync(app, st);
     // Адаптер туннеля Xray создаёт сам — ждём его и пускаем через kill switch.
     let a = app.clone();
@@ -967,7 +1039,7 @@ async fn start_core_blocking(app: &AppHandle, allow_tun: bool) -> Res<()> {
         .map_err(|e| e.to_string())?
 }
 
-/// Возвращает план гибрида, если его маршруты включены (для `PlanOnly`).
+/// Возвращает план гибрида. При подборе v2 не включает прямые маршруты.
 fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridStart) -> Res<Option<zapret::Hybrid>> {
     // По одному: «Авто», смена сервера и подбор могут перезапускать VPN одновременно,
     // и один запуск убил бы ядро другого. Внутри никто сюда снова не заходит.
@@ -1000,8 +1072,17 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         }
         .into());
     }
-    if !allow_tun {
+    if !allow_tun && !ARCH_V2 {
         settings.tun = false;
+    }
+    let rules_only = ARCH_V2 && settings.zapret && rxvpn_core::xray::has_vpn_rules(&settings);
+    if rules_only {
+        rxvpn_core::xray::validate_rules_only_dns(&settings)?;
+        settings.tun = true;
+        settings.zapret = false;
+        settings.zapret_hybrid = true;
+        settings.kill_switch = true;
+        settings.route = RouteMode::Global;
     }
     // «Разрешить IPv6» включено, а у сетевых карт нет IPv6-адреса из интернета: программы
     // получали бы IPv6-адреса сайтов и шли по ним первыми, а соединения «напрямую» рвались
@@ -1014,22 +1095,40 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         }
     }
     st.ipv6_off.store(v6_off, Ordering::SeqCst);
-    if !runner::xray_path(&st.paths.core).exists() {
+    if !(ARCH_V2 && settings.tun) && !runner::xray_path(&st.paths.core).exists() {
         return Err(trs!("Ядро Xray не скачано. Открой настройки → «Скачать ядро»").into());
     }
-    if settings.route == RouteMode::Blocked && !geodata::present(&st.paths.core) {
+    if !(ARCH_V2 && settings.tun) && settings.route == RouteMode::Blocked && !geodata::present(&st.paths.core) {
         return Err(trs!("Для «Только заблокированное» нужны списки блокировок: \
                     открой «Правила» → «Обновить списки»")
             .into());
     }
-    if settings.tun && !winsys::is_admin() {
+    if settings.tun && !ARCH_V2 && !winsys::is_admin() {
         // Проверяем ДО остановки: текущее подключение продолжает работать.
         return Err(NEED_ADMIN.into());
+    }
+    #[cfg(all(windows, feature = "arch-v2"))]
+    let tun_client = settings.tun.then(|| {
+        connect_stage(app, trs!("Запрашиваю права для TUN"));
+        zapret_worker_client(st)
+    }).transpose()?;
+    #[cfg(all(windows, feature = "arch-v2"))]
+    if let Some(client) = tun_client.as_ref() {
+        let sidecar = nodes.iter().chain(&site_nodes).any(|node| rxvpn_core::singbox::is_sidecar_link(&node.link));
+        connect_stage(app, trs!("Готовлю защищённое ядро TUN и списки маршрутов"));
+        let prepared = zapret_worker::tun_prepare(client, settings.kill_switch, settings.route == RouteMode::Blocked, sidecar);
+        if zapret_worker::tun_protected(client) {
+            st.remote_kill.store(true, Ordering::SeqCst);
+        }
+        prepared?;
+    }
+    if settings.tun && settings.kill_switch && !ARCH_V2 {
+        kill_enable(app, st)?;
     }
 
     let was_connected = is_connected(st);
     // Перезапуск в том же режиме «Браузер»: прокси не снимаем — без окна трафика напрямую.
-    let hold_proxy = was_connected && settings.system_proxy && !settings.tun && st.proxy_set.lock().unwrap().is_some();
+    let hold_proxy = (was_connected || ARCH_V2) && settings.system_proxy && !settings.tun && owns_system_proxy(st);
     stop_core_ex(st, hold_proxy);
     let proxy_hold = ProxyHold { st, armed: hold_proxy };
     stop_zapret(st); // zapret-без-VPN и VPN вместе не работают (гибрид поднимем ниже заново)
@@ -1067,7 +1166,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         });
         match r {
             Ok(h) => {
-                settings.zapret_hybrid = true;
+                settings.zapret_hybrid = !ARCH_V2 || how != HybridStart::PlanOnly;
                 planned = Some(h);
             }
             Err(e) => {
@@ -1080,12 +1179,16 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
     }
 
     let my_gen = st.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    if ARCH_V2 && settings.zapret_hybrid && !zapret_running(st) {
+        settings.zapret_hybrid = false;
+        planned = None;
+    }
     // Каждая попытка: 0 — запускается, 1 — подключение записано, 2 — умерла до этого.
     // Xray, не принявший конфиг, умирает внутри XrayProcess::start, и on_exit
     // успевает сработать раньше, чем start вернёт ошибку: это не «упал во время
     // работы» (уведомление, сброс), а неудачный запуск — его обработает вызывающий,
     // и «Авто» сможет попробовать без кривого сервера.
-    let launch = |nodes: &[Node], with_sites: bool| -> Res<(XrayProcess, RunInfo, Arc<std::sync::atomic::AtomicU8>)> {
+    let launch = |nodes: &[Node], with_sites: bool| -> Res<(VpnProcess, RunInfo, Arc<std::sync::atomic::AtomicU8>)> {
         let armed = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let armed_cb = armed.clone();
         let auto = nodes.len() > 1;
@@ -1119,7 +1222,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
                 r.backup = None;
             });
         }
-        let opts = RunOpts { metrics_port: Some(metrics_port), probe_port: Some(probe_port), sites: &routes, tor, direct: Some((direct_port, &direct_pass)) };
+        let opts = RunOpts { rules_only, metrics_port: Some(metrics_port), probe_port: Some(probe_port), sites: &routes, tor, direct: Some((direct_port, &direct_pass)) };
         let cfg = build_run_config(&up, &settings, &opts);
         let active = if auto { auto_tag(prefer) } else { "proxy".to_string() };
         let mut extra: Vec<String> = Vec::new();
@@ -1132,13 +1235,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         let app_exit = app.clone();
         // Конфиг — через stdin: файл в папке data можно было бы подменить до того,
         // как его прочтёт xray (а он бывает от администратора).
-        let proc = XrayProcess::start(
-            &st.paths.core,
-            &serde_json::to_vec(&cfg).unwrap(),
-            move |line| {
-                emit_log(&app_line, line);
-            },
-            move || {
+        let on_exit = move || {
                 if armed_cb.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                     return; // умер, не начав работать
                 }
@@ -1147,24 +1244,53 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
                     // Мы его не останавливали — значит упал. Убираем прокси,
                     // иначе у человека пропадёт интернет. И zapret гибрида:
                     // без VPN он не нужен, а окно показало бы «Без VPN · zapret».
-                    stop_core(st.inner());
+                    stop_core_ex(st.inner(), ARCH_V2);
                     if st.hybrid.lock().unwrap().is_some() {
                         stop_zapret(st.inner());
                     }
-                    if st.kill.lock().unwrap().is_some() {
+                    if kill_is_active(&st) {
                         // Kill switch держит интернет закрытым — ничего не утекает мимо VPN.
                         log(&app_exit, trs!("kill switch: Xray остановился — интернет закрыт, пока не подключишься снова или не снимешь блокировку"));
                         let _ = app_exit.emit("core-exit", trs!("Xray остановился. Kill switch закрыл интернет, чтобы ничего не ушло мимо VPN"));
                         notify(&app_exit, trs!("rxvpn: интернет закрыт"), trs!("VPN упал, kill switch не пустил трафик мимо него. Подключись снова или сними блокировку в окне."));
+                    } else if ARCH_V2 && owns_system_proxy(&st) {
+                        let message = trs!("VPN остановился. Системный прокси оставлен включённым до переподключения или ручного снятия.");
+                        let _ = app_exit.emit("core-exit", message);
+                        notify(&app_exit, trs!("rxvpn отключился"), message);
                     } else {
                         let _ = app_exit.emit("core-exit", trs!("Ядро Xray остановилось само — смотри лог"));
                         notify(&app_exit, trs!("rxvpn отключился"), trs!("Ядро Xray остановилось. Открой окно — причина в логе."));
                     }
                     changed(&app_exit);
                 }
-            },
-        );
-        let proc = proc?;
+            };
+        let launch_local = || XrayProcess::start(
+            &st.paths.core,
+            &serde_json::to_vec(&cfg).unwrap(),
+            move |line| emit_log(&app_line, line),
+            on_exit.clone(),
+        ).map(VpnProcess::Local);
+        #[cfg(all(windows, feature = "arch-v2"))]
+        let proc = if let Some(client) = tun_client.as_ref() {
+            let profile = tun_worker::TunProfile {
+                settings: settings.clone(),
+                rules_only,
+                nodes: nodes.to_vec(),
+                site_nodes: if with_sites { site_nodes.clone() } else { Vec::new() },
+                prefer,
+                metrics_port,
+                probe_port,
+                direct: (direct_port, direct_pass.clone()),
+                tor,
+            };
+            let result = zapret_worker::RemoteRun::start_tun(client.clone(), profile, on_exit.clone());
+            st.remote_kill.store(zapret_worker::tun_protected(client), Ordering::SeqCst);
+            result.map(VpnProcess::Tun)?
+        } else {
+            launch_local()?
+        };
+        #[cfg(not(all(windows, feature = "arch-v2")))]
+        let proc = launch_local()?;
         let info = RunInfo {
             gen: my_gen,
             auto,
@@ -1195,6 +1321,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         log(app, trs!("«Сайт → сервер»: Xray не принял сервер для сайтов — эти сайты закрыты, пока его не поменяешь"));
         let _ = app.emit("error-toast", trs!("Сервер из «Сайт → сервер» не запустился — эти сайты закрыты. Выбери для них другой сервер"));
     };
+    connect_stage(app, trs!("Запускаю ядро VPN"));
     let mut started = launch(&nodes, want_sites);
     if started.is_err() && want_sites {
         // Сначала проверим сервера для сайтов: один быстрый запуск без них.
@@ -1230,6 +1357,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
 
     *st.proc.lock().unwrap() = Some(proc);
     st.tun_active.store(settings.tun, Ordering::SeqCst);
+    st.rules_only.store(rules_only, Ordering::SeqCst);
     *st.active_tag.lock().unwrap() = Some(info.active.clone());
     *st.run.lock().unwrap() = Some(info.clone());
     // С этого момента падение — это «упал во время работы» (on_exit всё уберёт).
@@ -1238,8 +1366,17 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
     // В TUN весь трафик и так идёт через VPN — системный прокси не нужен.
     if settings.system_proxy && !settings.tun {
         let addr = format!("127.0.0.1:{}", settings.http_port);
-        match sysproxy::enable(&addr) {
+        let result = if ARCH_V2 { sysproxy::enable_guarded(&addr) } else { sysproxy::enable(&addr) };
+        match result {
             Ok(()) => *st.proxy_set.lock().unwrap() = Some(addr),
+            Err(e) if ARCH_V2 => {
+                if let Some(address) = sysproxy::recover_guard() {
+                    *st.proxy_set.lock().unwrap() = Some(address);
+                }
+                stop_core_ex(st, true);
+                stop_zapret(st);
+                return Err(tr!("Системный прокси не включился, VPN остановлен: {e}"));
+            }
             Err(e) => log(app, tr!("системный прокси не выставлен: {e}")),
         }
     }
@@ -1247,7 +1384,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
 
     // Ядро могло упасть ровно в момент, пока мы ставили прокси.
     if died_early || st.gen.load(Ordering::SeqCst) != my_gen {
-        stop_core(st);
+        stop_core_ex(st, ARCH_V2);
         if st.hybrid.lock().unwrap().is_some() {
             stop_zapret(st);
         }
@@ -1255,9 +1392,9 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
     }
 
     spawn_monitor(app.clone(), info.clone());
-    if settings.tun && settings.kill_switch {
+    if settings.tun && settings.kill_switch && !ARCH_V2 {
         kill_arm(app, st, my_gen);
-    } else {
+    } else if !(settings.tun && ARCH_V2) {
         kill_off(app, st, trs!("режим без kill switch"));
     }
     for r in &settings.site_servers {
@@ -1777,7 +1914,7 @@ fn connect_in_background(app: AppHandle, allow_tun: bool, from_autostart: bool) 
                 // UAC при входе в Windows не спросишь, а VPN человек не просил.
                 notify(&app, trs!("Zapret не включился"), trs!("Нужны права администратора: открой rxvpn и нажми «Подключить»"));
             }
-            Err(e) if e == NEED_ADMIN && from_autostart => {
+            Err(e) if e == NEED_ADMIN && from_autostart && !ARCH_V2 => {
                 // При входе в Windows UAC не спросишь — подключаемся через прокси.
                 log(&app, trs!("TUN требует прав администратора — при автозапуске подключаюсь в режиме прокси"));
                 if let Err(e) = start_core(&app, st.inner(), false) {
@@ -1805,11 +1942,48 @@ fn connect_in_background(app: AppHandle, allow_tun: bool, from_autostart: bool) 
 
 /// Запущенный winws: процесс + открытые (заблокированные от подмены) файлы движка.
 struct ZapretRun {
-    proc: runner::EngineProcess,
-    _lock: zapret::EngineLock,
+    proc: ZapretProcess,
     name: String,
     /// Порты, которые перехватывает winws, — для kill switch в гибриде. None — не разобрались.
     wf: Option<zapret::WfPorts>,
+}
+
+enum ZapretProcess {
+    #[cfg(not(all(windows, feature = "arch-v2")))]
+    Local { process: runner::EngineProcess, _lock: zapret::EngineLock },
+    #[cfg(all(windows, feature = "arch-v2"))]
+    Remote(zapret_worker::RemoteRun),
+}
+
+impl ZapretProcess {
+    fn is_running(&mut self) -> bool {
+        match self {
+            #[cfg(not(all(windows, feature = "arch-v2")))]
+            Self::Local { process, .. } => process.is_running(),
+            #[cfg(all(windows, feature = "arch-v2"))]
+            Self::Remote(process) => process.is_running(),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            #[cfg(not(all(windows, feature = "arch-v2")))]
+            Self::Local { process, .. } => process.stop(),
+            #[cfg(all(windows, feature = "arch-v2"))]
+            Self::Remote(process) => process.stop(),
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "arch-v2"))]
+fn zapret_worker_client(st: &AppState) -> Res<zapret_worker::Client> {
+    let mut slot = st.zapret_worker.lock().unwrap();
+    if let Some(client) = slot.as_ref().filter(|client| zapret_worker::ready(client)) {
+        return Ok(client.clone());
+    }
+    let client = zapret_worker::connect()?;
+    *slot = Some(client.clone());
+    Ok(client)
 }
 
 /// Имя стратегии, если zapret работает.
@@ -1867,7 +2041,7 @@ struct ZapretCfg {
 
 /// Папка стратегий rxvpn: встроенные Flowseal или скачанные кнопкой «Обновить».
 fn zstrategies(st: &AppState) -> PathBuf {
-    st.paths.data.join("zapret").join("strategies")
+    st.paths.data.join("zapret").join(if ARCH_V2 { "strategies-v2" } else { "strategies" })
 }
 
 fn zapret_cfg(st: &AppState) -> ZapretCfg {
@@ -1956,11 +2130,23 @@ async fn zapret_preflight(app: &AppHandle, st: &AppState, need_strategy: bool) -
     if need_strategy && c.strategy.is_empty() {
         return Err(trs!("Zapret: сначала подбери стратегию — «Подобрать лучшую»").into());
     }
-    if !winsys::is_admin() {
+    if !ARCH_V2 && !winsys::is_admin() {
         return Err(NEED_ADMIN.into());
     }
+    if ARCH_V2 && st.hybrid.lock().unwrap().is_some() {
+        stop_core_ex(st, true);
+    }
     stop_zapret(st);
-    ensure_engine(app, st, &c.root).await?;
+    #[cfg(all(windows, feature = "arch-v2"))]
+    {
+        connect_stage(app, trs!("Запрашиваю права для zapret"));
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || zapret_worker_client(&app.state::<AppState>()))
+            .await.map_err(|e| e.to_string())??;
+    }
+    if !ARCH_V2 {
+        ensure_engine(app, st, &c.root).await?;
+    }
     if let Some(n) = dpi_conflict() {
         return Err(tr!("Уже запущен {n} — другой zapret или GoodbyeDPI. Вдвоём они мешают друг другу: \
              останови его (у Flowseal — service.bat → «Remove Services», или закрой его окно) и попробуй снова"
@@ -1974,16 +2160,12 @@ async fn zapret_preflight(app: &AppHandle, st: &AppState, need_strategy: bool) -
 fn launch_winws(
     app: &AppHandle,
     c: &ZapretCfg,
-    engine: &Path,
-    run: &Path,
+    _engine: &Path,
+    _run: &Path,
     s: &zapret::Strategy,
     hybrid: Option<&zapret::Hybrid>,
     on_exit: impl Fn() + Send + Sync + 'static,
 ) -> Res<ZapretRun> {
-    let args = match hybrid {
-        Some(h) => zapret::prepare_hybrid(&c.root, s, run, h)?,
-        None => zapret::prepare(&c.root, s, run)?,
-    };
     // Свои сайты zapret (окно Zapret, «Почему не открывается») — в список стратегии.
     // И сайты гибрида (Twitch, свои): winws должен обходить блокировку и для них.
     let mut mine: Vec<String> = c
@@ -1993,24 +2175,48 @@ fn launch_winws(
         .map(|u| u.trim_start_matches("https://").to_string())
         .collect();
     mine.extend(c.hybrid_hosts.iter().cloned());
-    zapret::add_user_hosts(run, &mine);
-    let (_ver, lock) = zapret::engine_lock(engine)?;
-    let wf = zapret::wf_ports(&args);
-    let app_line = app.clone();
-    // Текущая папка — рабочая: пути к спискам в аргументах относительные.
-    let proc = runner::EngineProcess::start(
-        &engine.join("winws.exe"),
-        &args,
-        run,
-        Duration::from_millis(1500),
-        move |line| emit_log(&app_line, format!("[zapret] {line}")),
-        on_exit,
-    )?;
-    Ok(ZapretRun { proc, _lock: lock, name: s.name.clone(), wf })
+    #[cfg(all(windows, feature = "arch-v2"))]
+    {
+        let client = zapret_worker_client(&app.state::<AppState>())?;
+        let input = if !c.builtin || zapret::source_of(&c.root).is_some_and(|source| source.from_github) {
+            Some(zapret::StrategyInput::read(&c.root, s)?)
+        } else {
+            None
+        };
+        let process = zapret_worker::RemoteRun::start(
+            client, s.name.clone(), c.game, hybrid.map(|h| h.exclude.clone()),
+            hybrid.and_then(|h| h.iface), mine, input, on_exit,
+        )?;
+        return Ok(ZapretRun { proc: ZapretProcess::Remote(process), name: s.name.clone(), wf: None });
+    }
+    #[cfg(not(all(windows, feature = "arch-v2")))]
+    {
+        let args = match hybrid {
+            Some(h) => zapret::prepare_hybrid(&c.root, s, _run, h)?,
+            None => zapret::prepare(&c.root, s, _run)?,
+        };
+        zapret::add_user_hosts(_run, &mine);
+        let (_ver, lock) = zapret::engine_lock(_engine)?;
+        let wf = zapret::wf_ports(&args);
+        let app_line = app.clone();
+        // Текущая папка — рабочая: пути к спискам в аргументах относительные.
+        let process = runner::EngineProcess::start(
+            &_engine.join("winws.exe"),
+            &args,
+            _run,
+            Duration::from_millis(1500),
+            move |line| emit_log(&app_line, format!("[zapret] {line}")),
+            on_exit,
+        )?;
+        Ok(ZapretRun { proc: ZapretProcess::Local { process, _lock: lock }, name: s.name.clone(), wf })
+    }
 }
 
 /// Включить zapret с выбранной стратегией (VPN при этом выключается).
 fn start_zapret(app: &AppHandle, st: &AppState, c: &ZapretCfg) -> Res<()> {
+    if ARCH_V2 && rxvpn_core::xray::has_vpn_rules(&st.store.lock().unwrap().settings) {
+        return start_core_ex(app, st, true, HybridStart::FromPicker).map(|_| ());
+    }
     let scan = zapret::scan(&c.root, c.game)?;
     let s = scan
         .strategies
@@ -2111,7 +2317,7 @@ fn hybrid_plan(st: &AppState, nodes: &[Node], tun: bool, fresh: bool) -> Res<zap
     if !cfg!(windows) {
         return Err(trs!("zapret работает только в Windows").into());
     }
-    if !winsys::is_admin() {
+    if !ARCH_V2 && !winsys::is_admin() {
         return Err(trs!("нужны права администратора").into());
     }
     let iface = if tun {
@@ -2155,7 +2361,13 @@ fn start_hybrid_with(app: &AppHandle, st: &AppState, h: zapret::Hybrid) -> Res<(
             if dead.is_some() {
                 drop(dead);
                 kill_reinject_sync(&a, &st);
-                notify(&a, trs!("Zapret остановился"), trs!("Сайты «мимо VPN» идут без обхода — переподключись, причина в логе"));
+                if ARCH_V2 {
+                    stop_core_ex(&st, true);
+                    st.hybrid.lock().unwrap().take();
+                    notify(&a, trs!("Zapret остановился"), trs!("VPN остановлен, чтобы сайты гибрида не продолжили работать напрямую."));
+                } else {
+                    notify(&a, trs!("Zapret остановился"), trs!("Сайты «мимо VPN» идут без обхода — переподключись, причина в логе"));
+                }
                 changed(&a);
             }
         }
@@ -2187,6 +2399,11 @@ fn start_hybrid_with(app: &AppHandle, st: &AppState, h: zapret::Hybrid) -> Res<(
     Ok(())
 }
 
+fn connect_stage(app: &AppHandle, message: &str) {
+    log(app, message);
+    let _ = app.emit("connect-stage", message);
+}
+
 /// Подключиться в выбранном режиме: Xray (прокси/TUN) или zapret.
 async fn connect_any(app: &AppHandle, allow_tun: bool) -> Res<()> {
     let st = app.state::<AppState>();
@@ -2196,17 +2413,18 @@ async fn connect_any(app: &AppHandle, allow_tun: bool) -> Res<()> {
     if st.ztesting.load(Ordering::SeqCst) {
         return Err(trs!("Идёт подбор стратегии zapret — дождись конца или нажми «Стоп»").into());
     }
-    let (zmode, hybrid) = {
+    let (zmode, hybrid, rules_only) = {
         let s = st.store.lock().unwrap();
-        (s.settings.zapret, s.settings.zapret_hybrid)
+        let rules_only = ARCH_V2 && s.settings.zapret && rxvpn_core::xray::has_vpn_rules(&s.settings);
+        (s.settings.zapret, s.settings.zapret_hybrid || rules_only, rules_only)
     };
-    if !zmode {
+    if !zmode || rules_only {
         let mut how = HybridStart::Auto;
         // Запуск zapret и фоновый подбор — по одному (подбор ждать не станет).
         let mut _one = None;
         if hybrid && cfg!(windows) {
             // Гибрид: права, стратегия и движок — до VPN (движок может качаться).
-            if !winsys::is_admin() {
+            if !ARCH_V2 && !winsys::is_admin() {
                 return Err(NEED_ADMIN.into());
             }
             _one = Some(st.zop.lock().await);
@@ -2520,7 +2738,7 @@ async fn zapret_test(app: AppHandle, st: State<'_, AppState>) -> Res<ZTestResult
     if !cfg!(windows) {
         return Err(trs!("Zapret работает только в Windows").into());
     }
-    if !winsys::is_admin() {
+    if !ARCH_V2 && !winsys::is_admin() {
         return Err(NEED_ADMIN.into());
     }
     if st.ztesting.swap(true, Ordering::SeqCst) {
@@ -2540,7 +2758,7 @@ async fn zapret_test(app: AppHandle, st: State<'_, AppState>) -> Res<ZTestResult
     changed(&app);
     let r = zapret_test_run(&app, &st).await;
     match &r {
-        Ok((best, _, _, msg)) => note_check(&st, trs!("подбор zapret"), format!("{} — {msg}", best.as_deref().unwrap_or(trs!("ничего не подошло")))),
+        Ok((_, _, _, msg)) => note_check(&st, trs!("подбор zapret"), msg.clone()),
         Err(e) => note_check(&st, trs!("подбор zapret"), e.clone()),
     }
     drop(done);
@@ -2557,7 +2775,8 @@ async fn zapret_test_run(app: &AppHandle, st: &AppState) -> Res<(Option<String>,
     // Подбор из гибрида (VPN + zapret для YouTube): лучшую — в гибрид, а не в режим «без VPN».
     let hybrid_ctx = {
         let s = st.store.lock().unwrap();
-        s.settings.zapret_hybrid && !s.settings.zapret
+        (s.settings.zapret_hybrid && !s.settings.zapret)
+            || (ARCH_V2 && s.settings.zapret && rxvpn_core::xray::has_vpn_rules(&s.settings))
     };
     // Подбор не начался (движок не скачался, папка пуста…), а winws уже погашен —
     // вернуть zapret как был.
@@ -2583,7 +2802,8 @@ async fn zapret_test_run(app: &AppHandle, st: &AppState) -> Res<(Option<String>,
     };
     // Гибрид при работающем VPN: подбираем рядом с ним, VPN не выключаем —
     // иначе на несколько минут всё пошло бы напрямую с настоящего IP.
-    let keep_vpn: Option<zapret::Hybrid> = match (hybrid_ctx && was_vpn, was_hybrid.clone()) {
+    let prior_plan = if ARCH_V2 { None } else { was_hybrid.clone() };
+    let keep_vpn: Option<zapret::Hybrid> = match (hybrid_ctx && was_vpn, prior_plan) {
         (true, Some(h)) => Some(h),
         (true, None) => {
             // VPN шёл без гибрида (стратегии ещё не было) — перезапускаем его с
@@ -2732,7 +2952,7 @@ async fn zapret_test_run(app: &AppHandle, st: &AppState) -> Res<(Option<String>,
             };
             if !is_connected(st) {
                 Ok(Back::VpnOff)
-            } else if st.gen.load(Ordering::SeqCst) != vpn_gen {
+            } else if ARCH_V2 || st.gen.load(Ordering::SeqCst) != vpn_gen {
                 // VPN успели переподключить (без маршрутов гибрида) — поднимаем целиком.
                 start_core_ex(&a, st, true, HybridStart::FromPicker)
                     .map(|_| if st.hybrid.lock().unwrap().is_some() { Back::Hybrid } else { Back::NoHybrid })
@@ -2838,7 +3058,7 @@ fn drop_hybrid_routes(app: &AppHandle, st: &AppState, why: String, vpn_gen: u64)
     match start_core_ex(app, st, true, HybridStart::Skip) {
         Ok(_) => tr!("{why}сайты «мимо VPN» пока через VPN"),
         Err(e) => {
-            stop_core(st);
+            stop_core_ex(st, ARCH_V2);
             stop_zapret(st);
             changed(app);
             log(app, tr!("VPN не переподключился: {e} — выключен"));
@@ -3003,10 +3223,22 @@ async fn auto_repick(app: &AppHandle, my: u64) {
     if st.zgen.load(Ordering::SeqCst) != my || !zapret_running(&st) {
         return;
     }
-    // Какой запуск VPN несёт маршруты гибрида: переподключат — у нового их нет.
+    if ARCH_V2 && hybrid.is_some() && is_connected(&st) {
+        let a = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            start_core_ex(&a, a.state::<AppState>().inner(), true, HybridStart::PlanOnly)
+        })
+        .await;
+        if !matches!(result, Ok(Ok(Some(_)))) {
+            changed(app);
+            return;
+        }
+    } else {
+        stop_zapret(&st);
+    }
+    // При подборе в v2 обычный трафик браузера остаётся на маршрутах VPN.
     let vpn_gen = st.gen.load(Ordering::SeqCst);
     changed(app);
-    stop_zapret(&st);
     // Дальше zgen меняет «Отключить», другой режим или переподключение VPN.
     let gen0 = st.zgen.load(Ordering::SeqCst);
     let targets: Vec<(String, String)> = zapret::HEALTH_TARGETS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect();
@@ -3061,7 +3293,7 @@ async fn auto_repick(app: &AppHandle, my: u64) {
         };
         match hybrid {
             Some(h) if is_connected(st) && hyb && !zmode && st.hybrid.lock().unwrap().is_none() => {
-                if st.gen.load(Ordering::SeqCst) == vpn_gen {
+                if !ARCH_V2 && st.gen.load(Ordering::SeqCst) == vpn_gen {
                     start_hybrid_with(&a, st, h).map(|_| true).map_err(|e| drop_hybrid_routes(&a, st, e, vpn_gen))
                 } else {
                     // VPN успели переподключить (без маршрутов гибрида) — поднимаем целиком.
@@ -3575,8 +3807,9 @@ fn handoff_to_running(msg: &str) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], LOCK_PORT).into();
     let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return false };
     let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
     let mut hello = String::new();
-    let _ = BufReader::new(&s).read_line(&mut hello);
+    let _ = BufReader::new((&s).take(64)).read_line(&mut hello);
     if hello.trim() != "rxvpn" {
         return false; // порт занят чужой программой
     }
@@ -3647,6 +3880,11 @@ async fn app_traffic_stop(st: State<'_, AppState>) -> Res<()> {
 /// «Открыть интернет»: Xray упал, kill switch держит блокировку — снять её, не подключаясь.
 #[tauri::command]
 async fn kill_release(app: AppHandle, st: State<'_, AppState>) -> Res<View> {
+    if ARCH_V2 && !is_connected(&st) {
+        release_system_proxy(&st).map_err(|e| tr!("Системный прокси не выключился: {e}"))?;
+    }
+    #[cfg(all(windows, feature = "arch-v2"))]
+    remote_kill_off(&st)?;
     kill_off(&app, &st, trs!("сняли блокировку вручную"));
     refresh_tray(&app);
     Ok(view(&st))
@@ -4770,6 +5008,17 @@ fn apply_autostart(st: &AppState, enabled: bool, as_admin: bool) -> Res<()> {
     if !cfg!(windows) {
         return winsys::set_autostart(enabled, &line).map_err(|e| tr!("автозапуск: {e}"));
     }
+    if ARCH_V2 {
+        // Keep the existing scheduler task for rollback. Do not create a second
+        // launcher or silently clear its counterpart in HKCU.
+        if rxvpn_core::autostart::present() {
+            if enabled {
+                return Ok(());
+            }
+            return Err(trs!("Отключи старую задачу автозапуска из v1 с правами администратора.").into());
+        }
+        return winsys::set_autostart(enabled, &line).map_err(|e| tr!("автозапуск: {e}"));
+    }
     if enabled && as_admin {
         // Задача запускает защищённую копию (её создаёт копия же, с правами).
         if winsys::is_admin() && st.paths.protected {
@@ -4807,6 +5056,9 @@ async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settin
     let old = st.store.lock().unwrap().settings.clone();
     // «Telegram без VPN» меняется только своей кнопкой (tg_set), не общим сохранением.
     let mut settings = settings;
+    if ARCH_V2 {
+        settings.run_as_admin = old.run_as_admin;
+    }
     (settings.tg_proxy, settings.tg_port, settings.tg_secret, settings.tg_cf) =
         (old.tg_proxy, old.tg_port, old.tg_secret.clone(), old.tg_cf);
     // «DNS без подмены» — тоже только своей кнопкой (doh_set): она меняет DNS Windows.
@@ -4855,7 +5107,9 @@ async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settin
             trs!("шифрование state.json выключено")
         });
     }
-    let kill_wanted = settings.tun && settings.kill_switch;
+    let old_overlay = ARCH_V2 && old.zapret && rxvpn_core::xray::has_vpn_rules(&old);
+    let new_overlay = ARCH_V2 && settings.zapret && rxvpn_core::xray::has_vpn_rules(&settings);
+    let kill_wanted = new_overlay || (settings.tun && settings.kill_switch);
     st.store.lock().unwrap().settings = settings;
     persist(&st);
     if !kill_wanted {
@@ -4866,7 +5120,7 @@ async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settin
     }
     let restart = (running(&st) && mode_changed)
         || (is_connected(&st) && xray_changed)
-        || (zapret_running(&st) && zap_changed);
+        || (zapret_running(&st) && (zap_changed || old_overlay != new_overlay));
     if restart {
         let r = connect_any(&app, true).await;
         refresh_tray(&app);
@@ -4904,6 +5158,15 @@ async fn update_lists(app: AppHandle, st: State<'_, AppState>) -> Res<View> {
         r?;
     }
     Ok(view(&st))
+}
+
+#[tauri::command]
+async fn worker_service_setting(enabled: Option<bool>) -> Res<bool> {
+    #[cfg(all(windows, feature = "arch-v2"))]
+    return tauri::async_runtime::spawn_blocking(move || worker_service::setting(enabled))
+        .await.map_err(|e| e.to_string())?;
+    #[cfg(not(all(windows, feature = "arch-v2")))]
+    { let _ = enabled; Ok(false) }
 }
 
 /// Показать пробное уведомление (проверить, что Windows их пропускает).
@@ -5349,19 +5612,6 @@ fn test_bad_webview() -> bool {
 /// Папка профиля, которую получило главное окно (мини-окно берёт ту же).
 static WEBVIEW_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Профиль окна (WebView2): кэш, Code Cache, Local Storage, Preferences. Окно с правами
-/// администратора не должно читать его из папки data — туда пишет любая программа без
-/// прав, а подложенный профиль (кэш байткода V8, настройки) работал бы в окне, у которого
-/// есть все команды rxvpn. Поэтому копия с правами держит профиль у себя в Program Files
-/// (пишет туда только администратор), без прав — как раньше, в data.
-fn webview_dir(paths: &Paths, admin: bool) -> PathBuf {
-    if paths.protected && admin {
-        paths.app_dir.join("webview")
-    } else {
-        paths.data.join("webview")
-    }
-}
-
 /// Попросить права администратора. С правами rxvpn работает только из защищённой копии
 /// в Program Files: готова — окно UAC сразу для неё (в окне виден путь Program Files);
 /// нет или другая — для себя: такой запуск разложит копию (protect_and_launch).
@@ -5440,10 +5690,22 @@ fn protect_and_launch(exe: &Path, paths: &Paths, args: &[String]) -> Res<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(all(windows, feature = "arch-v2"))]
+    if worker_service::entry(&args) { return; }
+    #[cfg(all(windows, feature = "arch-v2"))]
+    if args.get(1).is_some_and(|arg| arg == zapret_worker::FLAG) {
+        zapret_worker::entry(&args[2..]);
+        return;
+    }
     let has = |a: &str| args.iter().any(|x| x == a);
     let from_autostart = has("--autostart");
     let mut connect_now = has("--connect");
     let relaunched = has("--relaunched");
+    let data_arg = args.iter()
+        .position(|a| a == "--data")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .filter(|path| rxvpn_core::protect::valid_data_dir(path));
     let zapret_test_now = has("--zapret-test");
     // Автопроверка выпуска (dev/release.py): собранный exe запускается рядом с работающей
     // rxvpn на пустой папке данных, окно зовёт настоящий get_view, рисует главную и
@@ -5451,7 +5713,18 @@ pub fn run() {
     // rxvpn не трогает ничего за пределами своей папки: ни замок второго запуска, ни реестр,
     // ни системный прокси, ни kill switch, ни сеть. С правами администратора не работает.
     let smoke = has("--smoke");
-    if smoke && winsys::is_admin() {
+    let webview_recovery = has("--webview-recovery");
+    if (webview_recovery || (smoke && !ARCH_V2)) && winsys::is_admin() {
+        return;
+    }
+    if ARCH_V2 && winsys::is_admin() {
+        if has("--standard-ui") {
+            winsys::message_box("rxvpn", &trs!("Windows не удалось запустить интерфейс с обычными правами."));
+            return;
+        }
+        if let Err(error) = winsys::restart_arch_v2_gui(from_autostart, connect_now, smoke, data_arg.as_deref()) {
+            winsys::message_box("rxvpn", &error);
+        }
         return;
     }
 
@@ -5489,12 +5762,6 @@ pub fn run() {
     // Защищённая копия в Program Files (см. core/src/protect.rs): данные — в папке
     // портативной, её путь приходит аргументом --data.
     let protected = rxvpn_core::protect::is_protected(&app_dir);
-    let data_arg = args
-        .iter()
-        .position(|a| a == "--data")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from)
-        .filter(|p| rxvpn_core::protect::valid_data_dir(p));
     // Копию запустили без --data (старая кнопка «Обновить», ярлык на Program Files) —
     // берём папку с прошлого запуска; она записана в Program Files, куда пишет только
     // администратор. С --data — запоминаем.
@@ -5582,12 +5849,12 @@ pub fn run() {
     // UAC — и при входе в Windows) и закрывается; новая ждёт, пока эта отпустит
     // замок. Отказали в окне — работаем без прав: VPN «Браузер» и Telegram можно,
     // zapret и «Все программы» — нет.
-    let mut elevate_refused: Option<String> = None;
+    let mut elevate_refused = webview_recovery.then(|| trs!("восстановление после сбоя WebView2").to_string());
     // При входе в Windows окна UAC не бывает: автозапуск с правами — задача планировщика
     // (её не подменить без прав). Пришли без прав из старого ключа Run — работаем без прав
     // и не просим их: окно UAC при входе человек должен считать подозрительным.
-    let autostart_needs_fix = from_autostart && store.settings.run_as_admin && !winsys::is_admin();
-    if cfg!(windows) && store.settings.run_as_admin && !winsys::is_admin() && !relaunched && !from_autostart && !test_alone {
+    let autostart_needs_fix = !ARCH_V2 && from_autostart && store.settings.run_as_admin && !winsys::is_admin();
+    if cfg!(windows) && !ARCH_V2 && store.settings.run_as_admin && !winsys::is_admin() && !relaunched && !from_autostart && !test_alone && !webview_recovery {
         let mut a = vec!["--relaunched"];
         if connect_now {
             a.push("--connect");
@@ -5597,10 +5864,16 @@ pub fn run() {
             Err(e) => elevate_refused = Some(e),
         }
     }
+    let mut recovered_proxy = None;
     if !smoke {
         notify::init(&paths.data, APP_ICON);
         // Прошлый запуск мог упасть и оставить системный прокси на наш порт.
-        sysproxy::cleanup_stale(&format!("127.0.0.1:{}", store.settings.http_port));
+        let address = format!("127.0.0.1:{}", store.settings.http_port);
+        if ARCH_V2 {
+            recovered_proxy = sysproxy::recover_guard();
+        } else {
+            sysproxy::cleanup_stale(&address);
+        }
     }
     // …и системный DNS на наш DoH: вернёт spawn_doh_watch (нет прав — подскажет «Всё ли в порядке»).
     let sysdns_pending_at_start = rxvpn_core::sysdns::pending(&paths.data);
@@ -5620,12 +5893,13 @@ pub fn run() {
         store: Mutex::new(store),
         proc: Mutex::new(None),
         gen: AtomicU64::new(0),
-        proxy_set: Mutex::new(None),
+        proxy_set: Mutex::new(recovered_proxy),
         run: Mutex::new(None),
         active_tag: Mutex::new(None),
         ping: AtomicU64::new(0),
         last_test: Mutex::new(HashMap::new()),
         tun_active: AtomicBool::new(false),
+        rules_only: AtomicBool::new(false),
         testing: AtomicBool::new(false),
         speed_all_busy: AtomicBool::new(false),
         speed_all_cancel: Arc::new(AtomicBool::new(false)),
@@ -5635,6 +5909,7 @@ pub fn run() {
         auto_bad: Mutex::new(HashMap::new()),
         auto_down: AtomicBool::new(false),
         log_buf: Mutex::new(Default::default()),
+        webview_startup: Mutex::new(Vec::new()),
         checks: Mutex::new(Vec::new()),
         doh: tokio::sync::Mutex::new(None),
         doh_info: Mutex::new(None),
@@ -5643,6 +5918,8 @@ pub fn run() {
         doh_stuck: AtomicBool::new(sysdns_pending_at_start),
         last_report: Mutex::new(None),
         zapret: Mutex::new(None),
+        #[cfg(all(windows, feature = "arch-v2"))]
+        zapret_worker: Mutex::new(None),
         zgen: AtomicU64::new(0),
         pause: Mutex::new(None),
         pause_gen: AtomicU64::new(0),
@@ -5657,6 +5934,7 @@ pub fn run() {
         wl_busy: AtomicBool::new(false),
         zapret_broken: AtomicBool::new(false),
         kill: Mutex::new(None),
+        remote_kill: AtomicBool::new(false),
         fallback_tried: Mutex::new(Default::default()),
         app_traffic: Mutex::new(None),
         dns_leak: AtomicBool::new(false),
@@ -5696,7 +5974,7 @@ pub fn run() {
             // Окно создаём сами (в tauri.conf.json у него "create": false):
             // в портативном режиме кэш WebView2 кладём в папку data, а при
             // автозапуске окно не показываем — программа сидит в трее.
-            let cfg = app
+            let mut cfg = app
                 .config()
                 .app
                 .windows
@@ -5704,62 +5982,98 @@ pub fn run() {
                 .find(|w| w.label == "main")
                 .cloned()
                 .ok_or(trs!("нет окна main в tauri.conf.json"))?;
-            let (portable, protected, data, webview_dir, autostart, as_admin, auto_connect) = {
+            if ARCH_V2 {
+                cfg.title = trs!("rxvpn архитектура v2").to_string();
+            }
+            let (portable, protected, data, autostart, as_admin, auto_connect) = {
                 let st = app.state::<AppState>();
                 let s = st.store.lock().unwrap();
-                (st.paths.portable, st.paths.protected, st.paths.data.clone(), webview_dir(&st.paths, winsys::is_admin()), s.settings.autostart, s.settings.run_as_admin, s.settings.auto_connect)
+                (st.paths.portable, st.paths.protected, st.paths.data.clone(), s.settings.autostart, s.settings.run_as_admin, s.settings.auto_connect)
             };
+            let mut diagnostics = webviewdiag::Startup::new(app.handle(), portable, protected);
             let admin_copy = protected && winsys::is_admin();
-            let marker = webview_dir.with_file_name("webview-fallback");
-            let legacy_marker = data.join("webview-fallback");
-            let fallback = || -> std::io::Result<Option<PathBuf>> {
-                if admin_copy {
-                    rxvpn_core::protect::fallback_webview_dir().map(Some).ok_or_else(|| {
-                        std::io::Error::other(trs!("Не удалось определить защищённую папку профиля WebView2"))
-                    })
-                } else {
-                    Ok(None)
+            let admin_root = if admin_copy {
+                match rxvpn_core::protect::admin_webview_root() {
+                    Ok(root) => {
+                        diagnostics.inspect("protected root", Some(&root));
+                        Some(root)
+                    }
+                    Err(e) => {
+                        diagnostics.record(format!("protected root failed: {e:?}"));
+                        let error = tr!("Защищённая папка WebView2 недоступна: {e}");
+                        log(app.handle(), &error);
+                        diagnostics.show_native(admin_copy && !from_autostart);
+                        app.handle().exit(1);
+                        return Ok(());
+                    }
                 }
-            };
-            let use_fallback = admin_copy && (marker.exists() || legacy_marker.exists());
-            let first = if use_fallback {
-                fallback()?
-            } else {
-                (admin_copy || portable).then_some(webview_dir.clone())
-            };
+            } else { None };
+            let marker = admin_root.as_ref().map(|r| r.join("prefer-recovery-v2"));
+            let prefer_recovery = marker.as_ref().is_some_and(|p| p.is_file());
+            let (first, second) = if let Some(root) = &admin_root {
+                let (a, b) = if prefer_recovery { ("recovery-v2", "profile-v2") } else { ("profile-v2", "recovery-v2") };
+                (Some(root.join(a)), Some(root.join(b)))
+            } else if portable {
+                (Some(data.join("webview")), (smoke || ARCH_V2).then(|| data.join("webview-recovery")))
+            } else { (None, None) };
             #[cfg(debug_assertions)]
             let first = if test_bad_webview() { std::env::current_exe().ok() } else { first };
-            let make = |dir: Option<PathBuf>| {
+            let mut make = |label: &str, dir: Option<&Path>| -> tauri::Result<()> {
+                diagnostics.inspect(label, dir);
+                if portable && !admin_copy {
+                    if let Some(profile) = dir {
+                        // WebView2 displays its own modal dialog if this path
+                        // is a file. Detect the obstruction before calling it.
+                        if let Err(error) = std::fs::create_dir_all(profile.join("EBWebView")) {
+                            diagnostics.record(format!("{label}: EBWebView unavailable: {error}"));
+                            return Err(error.into());
+                        }
+                    }
+                }
                 let mut b = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?.visible(!from_autostart);
                 if let Some(d) = dir {
-                    b = b.data_directory(d);
+                    b = b.data_directory(d.to_path_buf());
                 }
-                b.build()
+                let result = b.build();
+                match &result {
+                    Ok(_) => diagnostics.record(format!("{label}: window created")),
+                    Err(error) => diagnostics.record(format!("{label}: failed: {error:?}")),
+                }
+                diagnostics.inspect(&format!("after {label}"), dir);
+                result.map(|_| ())
             };
-            match make(first.clone()) {
-                Ok(_) => {
+            match make("initial attempt", first.as_deref()) {
+                Ok(()) => {
                     if let Some(d) = first {
                         let _ = WEBVIEW_DIR.set(d);
                     }
                 }
                 Err(e) if (portable || admin_copy) && first.is_some() => {
                     log(app.handle(), tr!("окно не открылось с профилем {}: {e} — пробую запасную папку", first.as_deref().map(|p| p.display().to_string()).unwrap_or_default()));
-                    let fb = if use_fallback {
-                        Some(webview_dir.clone())
-                    } else if smoke {
-                        Some(data.join("webview-recovery"))
-                    } else {
-                        fallback()?
-                    };
-                    make(fb.clone())?;
-                    if admin_copy && !use_fallback {
-                        let _ = std::fs::File::create_new(&marker);
+                    let mut fb = second;
+                    let mut fallback = make("fallback attempt", fb.as_deref());
+                    if fallback.is_err() && ARCH_V2 && portable && !admin_copy && fb.is_some() {
+                        fb = None;
+                        fallback = make("Windows default profile", None);
+                    }
+                    if fallback.is_err() {
+                        diagnostics.show_native(admin_copy && !from_autostart);
+                        app.handle().exit(1);
+                        return Ok(());
+                    }
+                    if let Some(marker) = marker {
+                        if prefer_recovery { let _ = std::fs::remove_file(marker); }
+                        else { let _ = std::fs::File::create_new(marker); }
                     }
                     if let Some(d) = fb {
                         let _ = WEBVIEW_DIR.set(d);
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Err(_) => {
+                    diagnostics.show_native(admin_copy && !from_autostart);
+                    app.handle().exit(1);
+                    return Ok(());
+                }
             }
 
             #[cfg(debug_assertions)]
@@ -5779,7 +6093,7 @@ pub fn run() {
             }
             // Портативную папку могли перенести — обновляем путь в автозапуске; с правами
             // администратора — пересоздаём задачу планировщика (и убираем старый ключ Run).
-            if autostart {
+            if autostart && !webview_recovery {
                 if let Err(e) = apply_autostart(&app.state::<AppState>(), true, as_admin) {
                     log(app.handle(), e);
                 }
@@ -5789,7 +6103,12 @@ pub fn run() {
                      Перезапусти rxvpn от администратора (Ещё → Настройки → «Сохранить»): автозапуск станет задачей планировщика, без окна UAC при входе"));
             }
             kill_adopt(app.handle());
-            if connect_now || auto_connect {
+            let architecture_requires_consent = ARCH_V2 && {
+                let s = app.state::<AppState>();
+                let settings = &s.store.lock().unwrap().settings;
+                settings.zapret || settings.zapret_hybrid || settings.tun
+            };
+            if (connect_now || auto_connect) && !webview_recovery && !architecture_requires_consent {
                 connect_in_background(app.handle().clone(), true, from_autostart);
             }
             spawn_sub_updater(app.handle().clone());
@@ -5802,9 +6121,8 @@ pub fn run() {
             }
             dohui::spawn_doh_watch(app.handle().clone());
             if app.state::<AppState>().state_locked.load(Ordering::SeqCst) {
-                log(app.handle(), trs!("state.json зашифрован под другой учёткой Windows или на другом компе — открыть его здесь нельзя. \
-                     Файл не тронут; изменения в этом запуске не сохранятся. Перенос на другой комп — через бэкап"));
-                notify(app.handle(), trs!("rxvpn: сервера не открылись"), trs!("state.json зашифрован под другой учёткой Windows. Подробности — в логе"));
+                log(app.handle(), trs!("Не удалось прочитать или расшифровать state.json. Исходный файл сохранён, изменения в этом запуске не записываются. Для переноса на другой ПК используй бэкап."));
+                notify(app.handle(), trs!("rxvpn: сервера не открылись"), trs!("Не удалось прочитать state.json. Подробности в журнале."));
             }
             if let Some(why) = &elevate_refused {
                 log(app.handle(), tr!("запущен без прав администратора ({why}) — zapret и «Все программы» не включатся"));
@@ -5911,6 +6229,7 @@ pub fn run() {
             real_delay,
             save_settings,
             relaunch_admin,
+            worker_service_setting,
             take_startup_action,
             smoke_ready,
             zapret_get,
@@ -5962,7 +6281,7 @@ pub fn run() {
                 st.zcancel.store(true, Ordering::SeqCst);
                 // Выход — не падение: блокировку снимаем сами (фильтры kill switch переживают
                 // процесс, а Drop состояния при выходе может и не вызваться).
-                st.kill.lock().unwrap().take();
+                kill_off(app, &st, trs!("выход"));
             }
         });
 }

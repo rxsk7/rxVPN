@@ -18,8 +18,8 @@ tokio = { version = "1", features = ["sync", "rt", "time", "macros", "net", "io-
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-# 0.40: tor-dirmgr (Arti) просит <0.41, а sqlite в сборке может быть только одна.
-rusqlite = { version = "0.40", features = ["bundled"] }
+# 0.41 links the fixed bundled SQLite (RUSTSEC-2026-0459).
+rusqlite = { version = "0.41", features = ["bundled"] }
 sha2 = "0.10"
 # «Telegram без VPN» (tgproxy): AES-CTR обфускации MTProto и TLS к веб-входу Telegram.
 aes = "0.8"
@@ -36,10 +36,10 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa"]
 russh-sftp = "3"
 curve25519-dalek = "5"
 zeroize = { version = "1", features = ["serde"] }
-# Tor на Arti (этап 6). Точная версия: в Arti между версиями ломается API TorClient.
-arti-client = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls", "onion-service-client"], optional = true }
-tor-rtcompat = { version = "=0.47.0", default-features = false, features = ["tokio", "rustls"], optional = true }
-tor-chanmgr = { version = "=0.47.0", default-features = false, optional = true }
+# Pin the upstream SQLite compatibility fix until a crates.io release includes it.
+arti-client = { git = "https://gitlab.torproject.org/tpo/core/arti.git", rev = "7f66c4735b92a8e387b81126049ae60053f581de", default-features = false, features = ["tokio", "rustls", "onion-service-client"], optional = true }
+tor-rtcompat = { git = "https://gitlab.torproject.org/tpo/core/arti.git", rev = "7f66c4735b92a8e387b81126049ae60053f581de", default-features = false, features = ["tokio", "rustls"], optional = true }
+tor-chanmgr = { git = "https://gitlab.torproject.org/tpo/core/arti.git", rev = "7f66c4735b92a8e387b81126049ae60053f581de", default-features = false, optional = true }
 
 [features]
 default = []

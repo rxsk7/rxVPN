@@ -46,7 +46,7 @@ pub fn issues(i: &Inputs) -> Vec<Issue> {
         add("warn", tr!("Ядру Xray {d} дн. — свежее лучше обходит блокировки"), "core", trs!("Обновить"));
     }
     if i.dns_stuck {
-        add("bad", trs!("DNS Windows остался на rxvpn после сбоя — сайты открываются через запасные DNS").into(), "dnsfix", trs!("Вернуть DNS"));
+        add("bad", trs!("DNS Windows остался на rxvpn после сбоя").into(), "dnsfix", trs!("Вернуть DNS"));
     }
     if i.closed_rules > 0 {
         add("bad", tr!("Сайт → сервер: у {} правил(а) нет сервера — эти сайты закрыты", i.closed_rules), "sitesrv", trs!("Открыть"));

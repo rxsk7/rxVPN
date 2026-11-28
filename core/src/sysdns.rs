@@ -1,5 +1,5 @@
 //! Системный DNS Windows на время «DNS без подмены» (doh.rs): у сетевых карт с
-//! интернетом первым ставим 127.0.0.1 (и ::1), запасными — их прежние DNS.
+//! интернетом первым ставим 127.0.0.1 (и ::1).
 //!
 //! Порядок — чтобы никогда не остаться без интернета:
 //! 1. Что было (статические DNS из реестра, DHCP — пометкой) — сначала в запись
@@ -9,8 +9,8 @@
 //!    её DNS всей системе. В других ОС (тесты) — файл `data/dns-restore.json`.
 //! 2. Возврат — по этой записи: при выключении, отключении, выходе, панике и
 //!    при следующем запуске rxvpn, если прошлый упал. Вернули — запись удаляем.
-//! 3. Прежние DNS остаются запасными: если rxvpn не запущен (упал, комп
-//!    перезагрузили), Windows сама перейдёт на них — интернет не пропадёт.
+//! 3. В v1 прежние DNS остаются запасными, чтобы при аварии сеть работала.
+//!    В v2 резервные DNS убираются, чтобы Windows не обращалась к ним напрямую.
 //!
 //! Меняем через `netsh` по номеру карты (не по имени — оно бывает на любом
 //! языке), аргументы — отдельными строками, без оболочки; адреса проверены.
@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Iface {
     pub index: u32,
+    #[serde(default)]
+    pub v6_index: Option<u32>,
     pub guid: String,
     pub alias: String,
     /// Статические DNS (пусто — брались от DHCP/роутера).
@@ -34,6 +36,14 @@ pub struct Iface {
     pub v6_fallback: Vec<String>,
     /// IPv6 тоже меняли (слушаем на ::1).
     pub v6: bool,
+}
+
+impl Iface {
+    pub fn without_plaintext_fallback(mut self) -> Self {
+        self.v4_fallback.clear();
+        self.v6_fallback.clear();
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -69,7 +79,7 @@ fn args(v: &[&str]) -> Vec<String> {
 pub fn apply_cmds(i: &Iface) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut fam = |proto: &str, ours: &str, fallback: &[String]| {
-        let name = format!("name={}", i.index);
+        let name = format!("name={}", if proto == "ipv6" { i.v6_index.unwrap_or(i.index) } else { i.index });
         let addr = format!("address={ours}");
         out.push(args(&["interface", proto, "set", "dnsservers", &name, "source=static", &addr, "register=none", "validate=no"]));
         for (n, fb) in fallback.iter().enumerate() {
@@ -88,7 +98,7 @@ pub fn apply_cmds(i: &Iface) -> Vec<Vec<String>> {
 pub fn restore_cmds(i: &Iface) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut fam = |proto: &str, stat: &[String]| {
-        let name = format!("name={}", i.index);
+        let name = format!("name={}", if proto == "ipv6" { i.v6_index.unwrap_or(i.index) } else { i.index });
         match stat.split_first() {
             None => out.push(args(&["interface", proto, "set", "dnsservers", &name, "source=dhcp"])),
             Some((first, rest)) => {
@@ -143,17 +153,13 @@ pub fn apply(data: &Path, ifaces: Vec<Iface>) -> Result<Saved, String> {
     }
     let saved = Saved { ifaces };
     save(data, &saved)?;
-    let mut done: Vec<&Iface> = Vec::new();
     for i in &saved.ifaces {
         if let Err(e) = imp::run_all(&apply_cmds(i)) {
-            for d in done.iter().chain([&i]) {
-                let _ = imp::run_all(&restore_cmds(d));
+            if let Err(rollback) = restore(data) {
+                return Err(format!("{e}. {rollback}"));
             }
-            imp::store_clear(data);
-            imp::flush();
             return Err(tr!("DoH: DNS у «{}» не поменялся ({e}) — вернул как было", i.alias));
         }
-        done.push(i);
     }
     imp::flush();
     Ok(saved)
@@ -162,15 +168,24 @@ pub fn apply(data: &Path, ifaces: Vec<Iface>) -> Result<Saved, String> {
 /// Добавить карту, появившуюся после включения (переключился с Wi-Fi на кабель).
 pub fn add(data: &Path, i: Iface) -> Result<(), String> {
     let mut s = load(data).ok_or(trs!("DoH: запись возврата DNS пропала"))?;
-    if s.ifaces.iter().any(|x| x.index == i.index) {
-        return Ok(());
+    if let Some(original) = s.ifaces.iter().find(|x| x.guid.eq_ignore_ascii_case(&i.guid)) {
+        // A previous attempt may have changed only one address family.
+        let mut current = original.clone();
+        current.index = i.index;
+        current.v6_index = i.v6_index;
+        return imp::run_all(&apply_cmds(&current));
+    }
+    if s.ifaces.len() >= 32 {
+        return Err(trs!("DoH: слишком много сетевых карт в журнале восстановления").into());
     }
     s.ifaces.push(i.clone());
     save(data, &s)?;
     if let Err(e) = imp::run_all(&apply_cmds(&i)) {
-        let _ = imp::run_all(&restore_cmds(&i));
-        s.ifaces.retain(|x| x.index != i.index);
-        let _ = save(data, &s);
+        if let Err(rollback) = restore_iface(&i) {
+            return Err(format!("{e}. {rollback}"));
+        }
+        s.ifaces.retain(|x| !x.guid.eq_ignore_ascii_case(&i.guid));
+        save(data, &s)?;
         return Err(e);
     }
     imp::flush();
@@ -185,28 +200,32 @@ pub fn restore(data: &Path) -> Result<(), String> {
     }
     let Some(s) = load(data) else {
         // Испорченная запись: возвращаем DHCP на всех картах с нашим 127.0.0.1 — это безопаснее всего.
-        let r = imp::reset_ours();
-        if r.is_ok() {
-            imp::store_clear(data);
-        }
-        return r;
+        imp::reset_ours()?;
+        return imp::store_clear(data);
     };
     let mut errs = Vec::new();
-    for i in &s.ifaces {
-        if let Err(e) = imp::run_all(&restore_cmds(i)) {
-            // Карты больше нет — и возвращать нечего.
-            if imp::iface_exists(i.index) {
-                errs.push(format!("«{}»: {e}", i.alias));
-            }
+    for mut i in s.ifaces {
+        if !imp::current_indices(&mut i)? {
+            continue;
+        }
+        if let Err(e) = restore_iface(&i) {
+            errs.push(format!("«{}»: {e}", i.alias));
         }
     }
     imp::flush();
     if errs.is_empty() {
-        imp::store_clear(data);
-        Ok(())
+        imp::store_clear(data)
     } else {
         Err(tr!("DNS Windows вернулся не везде: {}", errs.join("; ")))
     }
+}
+
+fn restore_iface(iface: &Iface) -> Result<(), String> {
+    let mut result = Ok(());
+    for command in restore_cmds(iface) {
+        result = result.and(imp::run_all(&[command]));
+    }
+    result
 }
 
 /// Карты с интернетом (кроме туннеля `tun`) и их DNS сейчас.
@@ -275,12 +294,16 @@ mod imp {
         k.set_value(VALUE, &v.to_string()).map_err(|e| tr!("DoH: не записалось в реестр: {e}"))
     }
 
-    pub fn store_clear(_data: &Path) {
+    pub fn store_clear(_data: &Path) -> Result<(), String> {
         use winreg::enums::KEY_WRITE;
-        if let Ok(k) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(KEY, KEY_READ | KEY_WRITE) {
-            let _ = k.delete_value(VALUE);
+        let result = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(KEY, KEY_READ | KEY_WRITE)
+            .and_then(|key| key.delete_value(VALUE));
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
         }
-        let _ = RegKey::predef(HKEY_LOCAL_MACHINE).delete_subkey(KEY); // пустой ключ — убрать
     }
 
     fn reg(v6: bool, guid: &str, name: &str) -> String {
@@ -290,12 +313,13 @@ mod imp {
 
     struct Raw {
         index: u32,
+        v6_index: Option<u32>,
         guid: String,
         alias: String,
     }
 
     /// Карты: работает, не loopback, есть шлюз.
-    fn adapters(with_gateway: bool) -> Vec<Raw> {
+    fn adapters(with_gateway: bool) -> Result<Vec<Raw>, String> {
         use windows_sys::Win32::NetworkManagement::IpHelper::{GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH};
         use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
         let mut len: u32 = 32 * 1024;
@@ -310,17 +334,18 @@ mod imp {
         }
         let mut out = Vec::new();
         if r != 0 {
-            return out;
+            return Err(std::io::Error::from_raw_os_error(r as i32).to_string());
         }
         let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !p.is_null() {
             let a = unsafe { &*p };
             p = a.Next;
             // 1 — IfOperStatusUp; 24 — loopback.
-            if a.OperStatus != 1 || a.IfType == 24 || (with_gateway && a.FirstGatewayAddress.is_null()) {
+            if a.IfType == 24 || (with_gateway && (a.OperStatus != 1 || a.FirstGatewayAddress.is_null())) {
                 continue;
             }
             let index = unsafe { a.Anonymous1.Anonymous.IfIndex };
+            let v6_index = (a.Ipv6IfIndex != 0).then_some(a.Ipv6IfIndex);
             let guid = unsafe { std::ffi::CStr::from_ptr(a.AdapterName as *const std::ffi::c_char) }.to_string_lossy().to_string();
             let alias = if a.FriendlyName.is_null() {
                 String::new()
@@ -332,14 +357,14 @@ mod imp {
                 String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(a.FriendlyName, n) })
             };
             if index != 0 && guid.starts_with('{') {
-                out.push(Raw { index, guid, alias });
+                out.push(Raw { index, v6_index, guid, alias });
             }
         }
-        out
+        Ok(out)
     }
 
     pub fn targets(tun: &str, v6: bool) -> Vec<Iface> {
-        adapters(true)
+        adapters(true).unwrap_or_default()
             .into_iter()
             .filter(|r| !r.alias.eq_ignore_ascii_case(tun))
             .take(16)
@@ -348,24 +373,29 @@ mod imp {
                 let v6_static = parse_servers(&reg(true, &r.guid, "NameServer"), true);
                 let v4_fallback = if v4_static.is_empty() { parse_servers(&reg(false, &r.guid, "DhcpNameServer"), false) } else { v4_static.clone() };
                 let v6_fallback = if v6_static.is_empty() { parse_servers(&reg(true, &r.guid, "DhcpNameServer"), true) } else { v6_static.clone() };
-                Iface { index: r.index, guid: r.guid, alias: r.alias, v4_static, v6_static, v4_fallback, v6_fallback, v6 }
+                Iface { index: r.index, v6_index: r.v6_index, guid: r.guid, alias: r.alias, v4_static, v6_static, v4_fallback, v6_fallback, v6: v6 && r.v6_index.is_some() }
             })
             .collect()
     }
 
-    pub fn iface_exists(index: u32) -> bool {
-        adapters(false).iter().any(|r| r.index == index)
+    pub fn current_indices(iface: &mut Iface) -> Result<bool, String> {
+        let Some(current) = adapters(false)?.into_iter().find(|r| r.guid.eq_ignore_ascii_case(&iface.guid)) else {
+            return Ok(false);
+        };
+        iface.index = current.index;
+        iface.v6_index = current.v6_index.or(iface.v6_index);
+        Ok(true)
     }
 
     /// Файла нет или испорчен: у карт, где первым стоит наш 127.0.0.1, — DHCP.
     pub fn reset_ours() -> Result<(), String> {
         let mut errs = Vec::new();
-        for r in adapters(false) {
+        for r in adapters(false)? {
             for v6 in [false, true] {
                 let ns = reg(v6, &r.guid, "NameServer");
                 let ours = if v6 { "::1" } else { "127.0.0.1" };
                 if ns.split([',', ' ']).next().is_some_and(|f| f.trim() == ours) {
-                    let name = format!("name={}", r.index);
+                    let name = format!("name={}", if v6 { r.v6_index.unwrap_or(r.index) } else { r.index });
                     if let Err(e) = run(&args(&["interface", if v6 { "ipv6" } else { "ipv4" }, "set", "dnsservers", &name, "source=dhcp"])) {
                         errs.push(e);
                     }
@@ -393,8 +423,12 @@ mod imp {
         std::fs::write(&tmp, v).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
     }
-    pub fn store_clear(data: &Path) {
-        let _ = std::fs::remove_file(restore_file(data));
+    pub fn store_clear(data: &Path) -> Result<(), String> {
+        match std::fs::remove_file(restore_file(data)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
     pub fn run_all(_cmds: &[Vec<String>]) -> Result<(), String> {
         Err(trs!("системный DNS меняется только в Windows").into())
@@ -403,8 +437,8 @@ mod imp {
     pub fn targets(_tun: &str, _v6: bool) -> Vec<Iface> {
         Vec::new()
     }
-    pub fn iface_exists(_index: u32) -> bool {
-        false
+    pub fn current_indices(_iface: &mut Iface) -> Result<bool, String> {
+        Ok(false)
     }
     pub fn reset_ours() -> Result<(), String> {
         Ok(())
@@ -418,6 +452,7 @@ mod tests {
     fn wifi() -> Iface {
         Iface {
             index: 12,
+            v6_index: None,
             guid: "{A}".into(),
             alias: "Wi-Fi".into(),
             v4_static: vec![],
@@ -459,6 +494,22 @@ mod tests {
     }
 
     #[test]
+    fn strict_dns_keeps_rollback_without_plaintext_resolvers() {
+        let mut iface = wifi();
+        iface.v6_index = Some(18);
+        iface.v4_static = vec!["1.1.1.1".into()];
+        iface.v6_static = vec!["2001:db8::53".into()];
+        let restore = restore_cmds(&iface);
+        let strict = iface.without_plaintext_fallback();
+        let apply = apply_cmds(&strict);
+        assert_eq!(apply.len(), 2);
+        assert!(apply[0].iter().any(|arg| arg == "address=127.0.0.1"));
+        assert!(apply[1].iter().any(|arg| arg == "address=::1"));
+        assert!(apply[1].iter().any(|arg| arg == "name=18"));
+        assert_eq!(restore_cmds(&strict), restore);
+    }
+
+    #[test]
     fn restore_record_is_checked() {
         let good = serde_json::to_string(&Saved { ifaces: vec![wifi()] }).unwrap();
         assert_eq!(parse_saved(&good).unwrap().ifaces[0], wifi());
@@ -481,7 +532,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save(&dir, &Saved { ifaces: vec![wifi()] }).unwrap();
         assert!(pending(&dir));
-        imp::store_clear(&dir);
+        imp::store_clear(&dir).unwrap();
         assert!(apply(&dir, vec![wifi()]).is_err());
         assert!(!pending(&dir), "не поменяли — записи возврата нет");
         let _ = std::fs::remove_dir_all(&dir);

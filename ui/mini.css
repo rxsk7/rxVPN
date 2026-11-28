@@ -9,6 +9,7 @@ body.mini {
 .m-hero { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; min-width: 0; }
 /* длинные строки — многоточием по ширине окна, а не раздвигают его */
 .m-hero > *, .mini .m-server, .mini .cr-text { max-width: 100%; min-width: 0; }
+.mini .m-hero { background: radial-gradient(ellipse at center top, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%); }
 .mini .power-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini .power-wrap { width: 132px; height: 132px; }
 .mini .power, .mini .power:hover, .mini .power.on, .mini .power.busy {

@@ -328,7 +328,7 @@ pub async fn fetch_xray_asset(asset: &str, socks_port: Option<u16>) -> Result<Ve
     }
     let url = format!("https://github.com/XTLS/Xray-core/releases/latest/download/{asset}");
     // https_only — в том числе для редиректов GitHub на его CDN.
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(180)).https_only(true);
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(180)).https_only(true).no_proxy();
     if let Some(p) = socks_port {
         b = b.proxy(
             reqwest::Proxy::all(format!("socks5h://127.0.0.1:{p}")).map_err(|e| e.to_string())?,
@@ -373,6 +373,21 @@ pub fn sha256_hex(data: &[u8]) -> String {
     sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Install the release-pinned Windows engine without network access.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn install_bundled_tun(dir: &Path) -> Result<(), String> {
+    let bytes = include_bytes!("../assets/tun-x64.zip");
+    install_core_zip(bytes, dir)?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    for name in ["geoip-ru.dat", "geosite-ru.dat"] {
+        let mut entry = zip.by_name(name).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Распаковать архив ядра в папку. Возвращает список файлов.
 pub fn install_core_zip(bytes: &[u8], dir: &Path) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -405,8 +420,25 @@ pub fn install_core_zip(bytes: &[u8], dir: &Path) -> Result<Vec<String>, String>
         }
         files.push(rel.display().to_string());
     }
-    // Свежие хеши: с правами администратора ядро сверяется с ними перед каждым запуском.
-    let _ = crate::runner::record_core(dir); // не записалось — сверка запомнит при первом запуске
+    // В том числе при первой установке в отдельную защищённую папку помощника.
+    // Произвольные DLL из архива по-прежнему не принимаем.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if files.iter().any(|name| name == "xray.exe") {
+        let dll = include_bytes!("../assets/wintun-amd64/wintun.bin");
+        let license = include_bytes!("../assets/wintun-amd64/LICENSE-Wintun");
+        for (name, bytes) in [("LICENSE-Wintun", license.as_slice()), ("wintun.dll", dll.as_slice())] {
+            let path = dir.join(name);
+            if !std::fs::read(&path).is_ok_and(|old| old == bytes) {
+                let tmp = dir.join(format!(".wintun-{}.tmp", crate::vps::plan::uuid_v4()));
+                std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("{}: {e}", path.display())
+                })?;
+            }
+            files.push(name.to_owned());
+        }
+    }
+    crate::runner::record_core(dir)?;
     Ok(files)
 }
 
@@ -526,6 +558,7 @@ ok");
                 ("xray.exe", &b"MZ-xray"[..]),
                 ("geoip.dat", b"ip"),
                 ("evil.dll", b"MZ-evil"),
+                ("wintun.dll", b"MZ-untrusted"),
                 ("../escape.exe", b"MZ-escape"),
                 ("sub/xray.exe", b"MZ-nested"),
             ] {
@@ -538,6 +571,14 @@ ok");
         let _ = std::fs::remove_dir_all(&dir);
         let mut files = install_core_zip(&buf, &dir).unwrap();
         files.sort();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            assert_eq!(files, ["LICENSE-Wintun", "geoip.dat", "wintun.dll", "xray.exe"]);
+            let digest = sha256_hex(&std::fs::read(dir.join("wintun.dll")).unwrap());
+            assert!(crate::protect::KNOWN.contains(&("wintun.dll", digest.as_str())));
+            assert!(std::fs::read_to_string(dir.join(crate::runner::CORE_HASHES)).unwrap().contains(&format!("{digest}  wintun.dll")));
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
         assert_eq!(files, ["geoip.dat", "xray.exe"]);
         assert_eq!(std::fs::read(dir.join("xray.exe")).unwrap(), b"MZ-xray", "из корня, не из подпапки");
         assert!(!dir.join("evil.dll").exists() && !dir.parent().unwrap().join("escape.exe").exists());

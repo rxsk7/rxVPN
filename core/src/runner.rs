@@ -446,6 +446,21 @@ pub(crate) fn clean_env(cmd: &mut Command) {
     cmd.env_clear();
     if n > 0 && n < buf.len() {
         let win = String::from_utf16_lossy(&buf[..n]);
+        // SetupAPI expands system paths while staging Wintun on first use.
+        // Resolve these from Windows, never from the caller's environment.
+        let windows = std::path::Path::new(&win);
+        if let Some(std::path::Component::Prefix(prefix)) = windows.components().next() {
+            cmd.env("SystemDrive", prefix.as_os_str());
+        }
+        cmd.env("TEMP", windows.join("Temp"))
+            .env("TMP", windows.join("Temp"))
+            .env("USERPROFILE", windows.join(r"System32\config\systemprofile"));
+        if let Some(data) = crate::winsys::program_data() {
+            cmd.env("ProgramData", &data).env("ALLUSERSPROFILE", data);
+        }
+        if let Some(programs) = crate::winsys::program_files() {
+            cmd.env("ProgramFiles", programs);
+        }
         cmd.env("SystemRoot", &win)
             .env("windir", &win)
             .env("PATH", format!("{win}\\System32;{win}"));

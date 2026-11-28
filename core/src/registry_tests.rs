@@ -67,6 +67,24 @@ fn system_proxy_roundtrip() {
     use crate::sysproxy;
     sysproxy::enable("127.0.0.1:10901").unwrap();
     assert_eq!(sysproxy::current().as_deref(), Some("127.0.0.1:10901"));
+    assert!(!sysproxy::disable_if_current("127.0.0.1:10902").unwrap());
+    assert_eq!(sysproxy::current().as_deref(), Some("127.0.0.1:10901"));
+    assert!(sysproxy::disable_if_current("127.0.0.1:10901").unwrap());
+    assert_eq!(sysproxy::current(), None);
+    sysproxy::enable("127.0.0.1:10901").unwrap();
     sysproxy::cleanup_stale("127.0.0.1:10901");
+    assert_eq!(sysproxy::current(), None);
+
+    sysproxy::enable("127.0.0.1:10901").unwrap();
+    assert_eq!(sysproxy::recover_guard(), None);
+    sysproxy::enable_guarded("127.0.0.1:10902").unwrap();
+    assert_eq!(sysproxy::recover_guard().as_deref(), Some("127.0.0.1:10902"));
+    sysproxy::enable("127.0.0.1:10903").unwrap();
+    assert_eq!(sysproxy::recover_guard(), None);
+    sysproxy::release_guard("127.0.0.1:10902").unwrap();
+    assert_eq!(sysproxy::current().as_deref(), Some("127.0.0.1:10903"));
+    sysproxy::enable_guarded("127.0.0.1:10902").unwrap();
+    sysproxy::release_guard("127.0.0.1:10902").unwrap();
+    assert_eq!(sysproxy::recover_guard(), None);
     assert_eq!(sysproxy::current(), None);
 }

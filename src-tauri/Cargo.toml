@@ -10,6 +10,9 @@ name = "rxvpn_lib"
 # но под Windows cdylib не линкуется: у DLL больше 65535 экспортов.
 crate-type = ["rlib"]
 
+[features]
+arch-v2 = ["dep:windows-sys"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -30,3 +33,4 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7"
 winreg = "0.55"
+windows-sys = { version = "0.59", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Services", "Win32_System_Registry", "Win32_UI_Shell", "Win32_System_Threading"] }

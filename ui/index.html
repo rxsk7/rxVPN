@@ -377,6 +377,8 @@
           </div>
           <p class="hint hidden" id="wn-available"></p>
           <h3>0.21.0</h3>
+          <button class="wn-row" data-go="more:btn-settings"><span>0.21: включите службу в настройках, чтобы запускать TUN и zapret без повторных запросов прав</span><span class="nav-meta">Ещё → Настройки ›</span></button>
+          <button class="wn-row" data-go="routes"><span>0.21: в режиме zapret правила «Через VPN» подключают выборочный VPN для указанных сайтов и программ</span><span class="nav-meta">Правила ›</span></button>
           <button class="wn-row" data-go="home"><span>0.21: два щелчка по значку в трее открывают rxvpn; в мини-окне — Telegram и переключение режимов</span><span class="nav-meta">Трей ›</span></button>
           <button class="wn-row" data-go="home"><span>0.21: в гибридном режиме пауза отключает VPN, а zapret для YouTube и Discord продолжает работать</span><span class="nav-meta">Главная, трей ›</span></button>
           <button class="wn-row" data-go="more:btn-report"><span>Обратная связь из клиента и в Telegram</span><span class="nav-meta">Ещё ›</span></button>
@@ -466,11 +468,15 @@
       <label class="check"><input type="checkbox" name="auto_connect" /> Подключаться сразу при запуске</label>
       <label class="check"><input type="checkbox" name="close_to_tray" /> Крестик сворачивает в трей, а не закрывает</label>
       <p class="hint">Выйти совсем — правой кнопкой по значку у часов → «Выход».</p>
+      <div id="admin-launch-setting">
       <label class="check"><input type="checkbox" name="run_as_admin" /> Запускать с правами администратора</label>
       <p class="hint">Нужно для zapret и режима «Все программы»: они меняют сеть всего компа (драйвер WinDivert,
         сетевой адаптер TUN), а Windows разрешает это только администратору. С галочкой rxvpn при каждом
         запуске — и при входе в Windows — спросит права в окне «Да/Нет». Без неё спросит только когда
         понадобятся. Окно появилось, а rxvpn ты не запускал — жми «Нет».</p>
+      </div>
+      <label class="check hidden" id="worker-service-setting"><input type="checkbox" id="worker-service-toggle" disabled /> Установить службу для TUN и zapret</label>
+      <p class="hint hidden" id="helper-rights">Windows попросит подтверждение при установке и удалении службы. Со службой TUN и zapret запускаются без повторного запроса прав.</p>
 
       <h3>Подключение</h3>
       <div class="grid2">
@@ -597,6 +603,7 @@
         перед заменой сверяются подпись автора, хеш и что версия новее текущей.</p>
 
       <div class="dlg-actions">
+        <button type="button" class="ghost" id="btn-settings-report">Собрать сведения об ошибках</button>
         <button type="button" class="ghost" value="cancel" id="btn-settings-cancel">Отмена</button>
         <button type="submit" class="primary" value="save">Сохранить</button>
       </div>

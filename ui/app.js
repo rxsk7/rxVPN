@@ -158,13 +158,14 @@ function render() {
   renderHealth();
   const sel = V.servers.find((s) => s.id === V.selected);
   const zMode = !!V.settings.zapret;
+  const selective = !!V.vpn_rules_in_zapret;
 
   const st = $("status");
   st.dataset.state = busy || V.zapret_testing ? "busy" : isOn() ? "on" : "off";
   $("status-text").textContent = busy ? t("Подождите…")
     : V.zapret_testing ? t("Подбираю стратегию zapret…")
     : V.zapret_active ? t("Без VPN · zapret")
-    : V.connected ? (V.tun_active ? t("Подключено · все программы") : t("Подключено")) + (V.hybrid_active ? t(" · YouTube через zapret") : "")
+    : V.connected ? (V.rules_only ? t("Подключено · VPN по правилам") : V.tun_active ? t("Подключено · все программы") : t("Подключено")) + (V.hybrid_active ? t(" · YouTube через zapret") : "")
     : t("Отключено");
 
   const p = $("btn-connect");
@@ -175,7 +176,7 @@ function render() {
   renderHero();
   renderWelcome();
 
-  if (zMode) {
+  if (zMode && !selective) {
     $("cur-name").textContent = t("Zapret · без VPN");
     $("cur-meta").textContent = V.zapret_active ? t("стратегия «{zapret_name}»", { zapret_name: V.zapret_name })
       : V.settings.zapret_strategy ? t("стратегия «{zapret_strategy}»", { zapret_strategy: V.settings.zapret_strategy })
@@ -195,10 +196,12 @@ function render() {
 
   document.querySelectorAll("#seg-mode button").forEach((b) =>
     b.classList.toggle("active", b.dataset.mode === curMode()));
-  $("mode-hint").textContent = t(MODE_HINT[curMode()]);
+  const vpnRuleHint = t("Правила «Через VPN» используют выбранный сервер или режим «Авто». Остальное идёт напрямую через zapret, пока он работает.");
+  $("mode-hint").textContent = selective ? vpnRuleHint : t(MODE_HINT[curMode()]);
+  $("routes-note").textContent = selective ? vpnRuleHint : t("Сейчас режим «Без VPN» — маршруты действуют, когда включён VPN («Браузер» или «Все программы»).");
   $("routes-note").classList.toggle("hidden", !zMode);
   $("route-field").classList.toggle("dimmed", zMode);
-  document.querySelector(".servers").classList.toggle("muted-mode", zMode);
+  document.querySelector(".servers").classList.toggle("muted-mode", zMode && !selective);
   const zOn = V.zapret_active || V.hybrid_active;
   setMeta("zapret-meta", zOn ? t("работает: {zapret_name}", { zapret_name: V.zapret_name }) : V.settings.zapret_strategy || t("не выбрана"), zOn);
   renderTg();
@@ -288,6 +291,8 @@ function fmtClock(ms) {
 // GIF с лавиной — только пока идёт подключение (то же `busy`, что красит кнопку): при каждом
 // новом подключении — с первого кадра, после — выгружаем, чтобы не крутился зря.
 const K2_GIF = "img/avalanche-k2.gif";
+let connectStage = "";
+let connectError = "";
 let gifShown = false;
 let connecting = false; // нажали «Подключить» и ждём ответа (busy бывает и при отключении)
 function renderAvalanche() {
@@ -312,14 +317,14 @@ function renderHero() {
   const label = $("power-label");
   label.classList.toggle("on", on);
   label.classList.toggle("busy", busy || !!V.zapret_testing);
-  label.textContent = busy ? t("Подключаюсь…")
+  label.textContent = busy ? (connecting ? t("Подключаюсь…") : t("Подождите…"))
     : V.zapret_testing ? t("Подбираю стратегию…")
     : V.zapret_active ? t("Zapret работает")
     : V.connected ? t("Подключено")
     : V.paused ? t("Пауза")
     : t("Не подключено");
   let sub;
-  if (busy || V.zapret_testing) sub = t("Подождите немного");
+  if (busy || V.zapret_testing) sub = (connecting && connectStage) || t("Подождите немного");
   else if (V.zapret_active) sub = t("без VPN · {name}", { name: V.zapret_name || "" }) + " · " + fmtClock(Date.now() - connSince);
   else if (V.connected) {
     const parts = [V.active_name || $("cur-name").textContent];
@@ -331,13 +336,20 @@ function renderHero() {
     sub = t("Kill switch: интернет закрыт, пока VPN не вернётся");
     label.textContent = t("VPN упал");
     label.classList.add("busy");
+  } else if (V.proxy_blocked) {
+    sub = t("Системный прокси ждёт VPN. Переподключись или сними блокировку.");
+    label.textContent = t("VPN упал");
+    label.classList.add("busy");
   } else if (V.paused) {
     sub = V.pause_until ? t("VPN включится сам в {time} — или нажми на гору", { time: hhmm(V.pause_until) })
       : t("VPN выключен, пока не нажмёшь на гору");
     if (V.pause_zapret) sub += t(" · zapret работает");
   } else sub = V.servers.length || V.settings.zapret ? t("Нажми кнопку, чтобы подключиться") : "";
-  $("hero-sub").textContent = sub;
-  $("btn-kill-release").classList.toggle("hidden", !(V.kill_on && !V.connected && !busy));
+  const failure = !busy && !isOn() && !V.kill_on && !V.proxy_blocked && !V.paused && !V.zapret_testing && connectError;
+  $("hero-sub").textContent = failure || sub;
+  $("hero-sub").classList.toggle("pending", busy && connecting);
+  $("hero-sub").classList.toggle("connection-error", !!failure);
+  $("btn-kill-release").classList.toggle("hidden", !((V.kill_on || V.proxy_blocked) && !V.connected && !busy));
   $("pause-row").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));
 }
 // Часы:минуты по местному времени из unix-времени.
@@ -1087,8 +1099,12 @@ addEventListener("blur", closeMenu);
 
 function setBusy(b) { busy = b; render(); }
 
+let viewRequest = 0;
 async function refresh() {
-  V = await invoke("get_view");
+  const request = ++viewRequest;
+  const view = await invoke("get_view");
+  if (request !== viewRequest) return;
+  V = view;
   render();
 }
 
@@ -1115,12 +1131,21 @@ $("btn-connect").onclick = async () => {
     toast(t("Сначала подбери стратегию zapret"));
     return openZapret();
   }
+  connectStage = "";
+  connectError = "";
+  ++viewRequest;
   connecting = !isOn(); // лавина — только при подключении, не при отключении
   setBusy(true);
   $("real-res").textContent = "";
   adminKind = V.settings.zapret ? "zapret" : V.settings.zapret_hybrid ? "hybrid" : "tun";
-  try { V = await call(isOn() ? "disconnect" : "connect"); }
-  catch { await refresh(); }
+  try {
+    V = await call(isOn() ? "disconnect" : "connect");
+    ++viewRequest;
+  }
+  catch (error) {
+    if (connecting && String(error) !== "NEED_ADMIN") connectError = String(error);
+    refresh().catch(() => {});
+  }
   finally { connecting = false; setBusy(false); }
 };
 
@@ -2070,6 +2095,22 @@ $("set-lang").addEventListener("change", async (e) => {
     render();
   } catch {} // ошибку уже показал call()
 });
+const serviceToggle = $("worker-service-toggle");
+let serviceBusy = false;
+async function refreshWorkerService(enabled) {
+  if (serviceBusy) return;
+  serviceBusy = true;
+  serviceToggle.disabled = true;
+  try {
+    serviceToggle.checked = await call("worker_service_setting", { enabled });
+  } catch {
+    if (enabled !== null) serviceToggle.checked = !enabled;
+  } finally {
+    serviceBusy = false;
+    serviceToggle.disabled = false;
+  }
+}
+serviceToggle.addEventListener("change", () => refreshWorkerService(serviceToggle.checked));
 function fillSettings() {
   const s = V.settings;
   $("set-lang").value = s.lang || "";
@@ -2084,6 +2125,10 @@ function fillSettings() {
   form.autostart.checked = s.autostart;
   form.auto_connect.checked = s.auto_connect;
   form.close_to_tray.checked = s.close_to_tray;
+  $("admin-launch-setting").classList.toggle("hidden", V.worker_elevation);
+  $("worker-service-setting").classList.toggle("hidden", !V.worker_elevation);
+  if (V.worker_elevation) refreshWorkerService(null);
+  $("helper-rights").classList.toggle("hidden", !V.worker_elevation);
   form.run_as_admin.checked = s.run_as_admin && V.admin_ok;
   form.run_as_admin.disabled = !V.admin_ok;
   form.run_as_admin.title = V.admin_ok ? "" : t("Только у установленной версии (в Program Files)");
@@ -2131,7 +2176,7 @@ form.onsubmit = async (e) => {
     autostart: form.autostart.checked,
     auto_connect: form.auto_connect.checked,
     close_to_tray: form.close_to_tray.checked,
-    run_as_admin: form.run_as_admin.checked,
+    run_as_admin: V.admin_ok ? form.run_as_admin.checked : V.settings.run_as_admin,
     encrypt_state: form.encrypt_state.checked,
     sub_update_hours: Math.max(0, Math.min(168, Number(form.sub_update_hours.value) || 0)),
     notifications: form.notifications.checked,
@@ -2213,10 +2258,10 @@ function feedbackButtons() {
   $("btn-feedback-send").disabled = feedbackSending || !feedbackOptions.form || !$("feedback-text").value.trim();
   $("btn-feedback-chat").disabled = !feedbackOptions.chat;
 }
-async function openReport(error) {
+async function openReport(error, showDetails = !!error) {
   const pre = $("report-text");
   pre.textContent = t("Собираю…");
-  $("report-details").open = !!error;
+  $("report-details").open = showDetails;
   $("btn-report-copy").disabled = $("btn-report-save").disabled = true;
   if (!$("dlg-report").open) $("dlg-report").showModal();
   if (!feedbackSending) {
@@ -2249,6 +2294,7 @@ $("btn-feedback-send").onclick = async () => {
   finally { feedbackSending = false; field.readOnly = false; feedbackButtons(); }
 };
 $("btn-report").onclick = () => openReport(null);
+$("btn-settings-report").onclick = () => openReport(null, true);
 $("toast-report").onclick = () => {
   $("toast").classList.remove("show");
   // Окно поверх ошибки закрываем: отчёт — отдельным окном.
@@ -2313,7 +2359,7 @@ listen("speed-all-result", (e) => {
   if (speedRun) speedRun.done++;
   render();
 });
-listen("state-changed", () => refresh());
+listen("state-changed", () => { connectError = ""; refresh(); });
 listen("auto-status", (e) => {
   autoDelays = Object.fromEntries(e.payload.delays);
   if (V && e.payload.active_id !== V.active_id) { refresh(); return; }
@@ -2323,6 +2369,7 @@ listen("need-admin", async () => {
   await refresh();
   openAdmin(V.settings.zapret ? "zapret" : V.settings.zapret_hybrid ? "hybrid" : "tun");
 });
+listen("connect-stage", ({ payload }) => { if (connecting) { connectStage = payload; renderHero(); } });
 listen("error-toast", (e) => toast(e.payload, true));
 // Мини-окно: «Без VPN» без стратегии — подбор здесь, как кнопкой на главной.
 listen("open-zapret", () => { showPage("home"); if (curMode() === "zapret") openZapret(); else document.querySelector('#seg-mode button[data-mode="zapret"]').click(); });
@@ -3023,7 +3070,7 @@ function renderHealth() {
   const box = $("health"), btn = $("health-btn");
   const list = V.health || [];
   const top = list[0];
-  box.className = "health " + (top ? top.level : "ok");
+  box.className = "health " + (top ? top.level : busy ? "hidden" : "ok");
   $("health-text").textContent = top ? top.text + (list.length > 1 ? t(" (и ещё {n})", { n: list.length - 1 }) : "") : t("✓ Всё в порядке");
   box.title = list.map((x) => x.text).join("\n");
   btn.classList.toggle("hidden", !top);

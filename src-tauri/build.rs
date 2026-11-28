@@ -2,6 +2,20 @@ fn main() {
     // Английские строки подставляются при компиляции (rxvpn-i18n-macros) — пересобрать при правке перевода.
     println!("cargo:rerun-if-changed=../locales/en.json");
     check_update_env();
+    // Tauri embeds its manifest for the application binary. The WebView regression
+    // example also imports TaskDialogIndirect and needs Common Controls v6.
+    if std::env::var("TARGET").is_ok_and(|t| t.ends_with("windows-msvc")) {
+        if std::env::var_os("CARGO_FEATURE_ARCH_V2").is_some() {
+            // The same executable bootstraps the worker from the portable
+            // directory. Resolve its static DLL imports from System32.
+            println!("cargo:rustc-link-arg-bin=rxvpn=/DEPENDENTLOADFLAG:0x800");
+        }
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/check_admin_webview.manifest");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}", manifest.display());
+    }
     tauri_build::build()
 }
 

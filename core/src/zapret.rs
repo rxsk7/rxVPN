@@ -217,7 +217,7 @@ use std::io::Read as _;
 
 /// Скачать официальный zapret (≈8 МБ). `proxy` — через VPN, если нужно.
 pub async fn engine_download(engine: &Path, proxy: Option<&str>) -> Result<String, String> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(180)).https_only(true);
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(180)).https_only(true).no_proxy();
     if let Some(p) = proxy {
         b = b.proxy(reqwest::Proxy::all(p).map_err(|e| e.to_string())?);
     }
@@ -600,6 +600,77 @@ pub struct Strategy {
     pub args: Vec<Arg>,
     /// Что вырезали.
     pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyInput {
+    text: String,
+    directory: String,
+    files: HashMap<String, String>,
+}
+
+impl StrategyInput {
+    pub fn read(root: &Path, strategy: &Strategy) -> Result<Self, String> {
+        use base64::Engine;
+        let read = |rel: &str, limit: usize| -> Result<Vec<u8>, String> {
+            no_links(root, rel)?;
+            let mut bytes = Vec::new();
+            std::fs::File::open(root.join(rel)).map_err(|e| format!("{rel}: {e}"))?
+                .take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{rel}: {e}"))?;
+            if bytes.len() > limit {
+                return Err(tr!("{rel}: слишком большой"));
+            }
+            Ok(bytes)
+        };
+        let text = String::from_utf8_lossy(&read(&strategy.file, 1 << 20)?).into_owned();
+        let directory = strategy.file.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+        let mut files = HashMap::new();
+        let mut left: usize = 8 << 20;
+        for path in referenced_files(&strategy.args) {
+            if !root.join(path).exists() {
+                continue; // prepare handles missing standard user lists.
+            }
+            let bytes = read(path, left)?;
+            left -= bytes.len();
+            files.insert(path.to_string(), base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        Ok(Self { text, directory, files })
+    }
+
+    /// Materialize data only, in an admin-owned directory. The worker derives
+    /// the entire path allowlist itself by parsing the strategy again.
+    pub fn install(self, root: &Path, name: &str, game_filter: bool) -> Result<Strategy, String> {
+        use base64::Engine;
+        let invalid = || trs!("Недопустимый снимок стратегии zapret.").to_string();
+        if self.text.len() > 1 << 20 || !(self.directory.is_empty() || safe_file_name(&self.directory)) {
+            return Err(invalid());
+        }
+        let (args, notes) = parse_bat(&self.text, Path::new(&self.directory), game_filter)?;
+        let wanted: std::collections::HashSet<&str> = referenced_files(&args).collect();
+        let mut left: usize = 8 << 20;
+        for (path, content) in self.files {
+            if !wanted.contains(path.as_str()) {
+                return Err(invalid());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(content).map_err(|_| invalid())?;
+            left = left.checked_sub(bytes.len()).ok_or_else(invalid)?;
+            let out = root.join(path);
+            std::fs::create_dir_all(out.parent().ok_or_else(invalid)?).map_err(|e| e.to_string())?;
+            use std::io::Write as _;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(out)
+                .and_then(|mut file| file.write_all(&bytes)).map_err(|e| e.to_string())?;
+        }
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        Ok(Strategy { name: name.into(), file: String::new(), args, notes })
+    }
+}
+
+fn referenced_files(args: &[Arg]) -> impl Iterator<Item = &str> {
+    args.iter().filter_map(|arg| match &arg.val {
+        Val::File(path) | Val::AtFile(path) => Some(path.as_str()),
+        _ => None,
+    }).collect::<std::collections::BTreeSet<_>>().into_iter()
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1979,5 +2050,25 @@ start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443,%GameFilterTCP% --wf-
             prepare(&dir, st, &run).unwrap_or_else(|e| panic!("{}: {e}", st.name));
         }
         let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn elevated_strategy_input_uses_only_reparsed_files() {
+        let root = tmpdir("zsnapshot");
+        let mut input = StrategyInput {
+            text: "set \"LISTS=%~dp0lists\\\"\nwinws.exe --wf-tcp=443 --hostlist=\"%LISTS%list.txt\" --dpi-desync=fake".into(),
+            directory: String::new(),
+            files: [("lists/list.txt".to_string(), "ZXhhbXBsZS5vcmcK".to_string())].into(),
+        };
+        let staged = root.join("accepted");
+        let parsed = input.clone().install(&staged, "test", false).unwrap();
+        let args = prepare(&staged, &parsed, &root.join("run")).unwrap();
+        assert!(args.iter().any(|arg| arg == "--hostlist=files/lists/list.txt"));
+
+        input.files.clear();
+        input.files.insert("../outside.txt".into(), String::new());
+        assert!(input.install(&root.join("rejected"), "test", false).is_err());
+        assert!(!root.join("outside.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
