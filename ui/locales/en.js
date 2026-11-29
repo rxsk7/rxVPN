@@ -69,6 +69,7 @@ window.RX_EN = {
  "Windows попросит подтверждение при установке и удалении службы. Со службой TUN и zapret запускаются без повторного запроса прав.": "Windows asks for approval to install or remove the service. Once installed, TUN and zapret start without further elevation prompts.",
  "0.21: включите службу в настройках, чтобы запускать TUN и zapret без повторных запросов прав": "0.21: enable the service in Settings to start TUN and zapret without repeated elevation prompts",
  "0.21: в режиме zapret правила «Через VPN» подключают выборочный VPN для указанных сайтов и программ": "0.21: in zapret mode, VPN rules enable selective VPN for the specified sites and apps",
+ "0.21.1: в режиме «Без VPN» карточка VPN-сервера или «Авто» открывает список серверов": "0.21.1: in No VPN mode, the VPN server or Auto card opens the server list",
  "Правила ›": "Rules ›",
  "1 час": "1 hour",
  "1. Сервера.": "1. Servers.",

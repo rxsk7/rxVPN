@@ -120,6 +120,7 @@ function bestId() {
 /** Что-то включено: VPN или zapret. */
 const isOn = () => !!V && (V.connected || V.zapret_active);
 const curMode = () => (V.settings.zapret ? "zapret" : V.settings.tun ? "tun" : "proxy");
+const currentCardShowsZapret = () => !!V?.settings.zapret && !V.vpn_rules_in_zapret;
 const MODE_HINT = {
   proxy: tk("Через VPN — браузер, Telegram и программы, которые слушаются системного прокси"),
   tun: tk("Все программы и игры проходят через rxvpn, а что уйдёт в VPN — решает маршрут ниже (нужны права администратора)"),
@@ -176,7 +177,7 @@ function render() {
   renderHero();
   renderWelcome();
 
-  if (zMode && !selective) {
+  if (currentCardShowsZapret()) {
     $("cur-name").textContent = t("Zapret · без VPN");
     $("cur-meta").textContent = V.zapret_active ? t("стратегия «{zapret_name}»", { zapret_name: V.zapret_name })
       : V.settings.zapret_strategy ? t("стратегия «{zapret_strategy}»", { zapret_strategy: V.settings.zapret_strategy })
@@ -2535,7 +2536,7 @@ listen("zapret-progress", (e) => {
 
 $("btn-zapret").onclick = openZapret;
 $("btn-current").onclick = () => {
-  if (V?.settings.zapret) return openZapret();
+  if (currentCardShowsZapret()) return openZapret();
   showPage("servers");
   if (!V?.servers.length) $("import-text").focus();
 };
