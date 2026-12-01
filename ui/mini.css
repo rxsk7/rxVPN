@@ -4,8 +4,13 @@ body.mini {
   background: var(--card); border: 1px solid var(--line); border-radius: 14px;
   padding: 12px 14px 14px; gap: 10px; user-select: none;
 }
-.m-top { display: flex; align-items: center; justify-content: space-between; }
+.m-top { display: flex; align-items: center; justify-content: space-between; flex: none; }
 .m-brand { font: 600 14px var(--font-display); }
+.m-content {
+  display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; min-width: 0;
+  gap: inherit; overflow: hidden auto; scrollbar-width: thin;
+}
+.m-content > * { flex: none; }
 .m-hero { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; min-width: 0; }
 /* длинные строки — многоточием по ширине окна, а не раздвигают его */
 .m-hero > *, .mini .m-server, .mini .cr-text { max-width: 100%; min-width: 0; }
@@ -23,7 +28,11 @@ body.mini {
 .mini .power-label.busy { color: var(--orange); }
 .mini .hero-sub { font-size: 12px; text-align: center; }
 .mini .m-server { padding: 10px 12px; background: var(--card-2); box-shadow: none; }
-.m-speed { display: flex; justify-content: space-between; font: 600 13px var(--font-display); font-variant-numeric: tabular-nums; padding: 0 2px; }
+.m-speed {
+  display: flex; flex: none; justify-content: space-between; gap: 8px;
+  font: 600 13px var(--font-display); font-variant-numeric: tabular-nums; padding: 0 2px;
+}
+.m-speed > span { white-space: nowrap; }
 .m-speed.idle { opacity: .35; }
 
 #m-pause { margin: 4px auto 0; display: block; }

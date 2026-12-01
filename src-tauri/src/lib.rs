@@ -122,6 +122,8 @@ struct AppState {
     active_tag: Mutex<Option<String>>,
     /// Последняя задержка текущего сервера, мс (0 — неизвестно / не отвечает).
     ping: AtomicU64,
+    /// Скорость для мини-окна, которое могло пропустить события, пока было скрыто.
+    live_stats: Mutex<Stats>,
     /// Результаты «Проверить все»: id -> мс. «Авто» начинает с лучшего.
     last_test: Mutex<HashMap<String, u64>>,
     /// Текущее подключение идёт через TUN.
@@ -400,14 +402,22 @@ struct View {
     pause_until: Option<i64>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 struct Stats {
+    generation: u64,
     up_speed: u64,
     down_speed: u64,
     up_total: u64,
     down_total: u64,
     /// Задержка текущего сервера по последней проверке, мс.
     ping: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct MiniView {
+    view: View,
+    generation: u64,
+    stats: Option<Stats>,
 }
 
 #[derive(Serialize, Clone)]
@@ -978,22 +988,33 @@ fn free_ports(n: usize) -> Res<Vec<u16>> {
 
 /// Перед проверкой серверов отдельным (пробным) Xray. Пока работает TUN, весь трафик компа
 /// уходит в туннель — и пробный Xray тоже: он проверял бы сервера через текущий VPN. Поэтому
-/// привязываем его к настоящей сетевой карте, как основной Xray. Kill switch его пропускает:
-/// он разрешает xray.exe по пути к файлу. Карту не нашли — честно отказываем.
-fn probe_bind(st: &AppState) -> Res<()> {
+/// привязываем его к настоящей сетевой карте, как основной Xray. В v2 kill switch
+/// разрешает защищённое ядро помощника, а пробное ядро окна работает из другой папки.
+fn probe_bind(st: &AppState) -> Res<u64> {
+    let generation = st.gen.load(Ordering::SeqCst);
+    if ARCH_V2 && kill_is_active(st) {
+        return Err(trs!("Kill switch блокирует отдельную проверку серверов. Штатно отключи VPN в rxVPN и повтори проверку.").into());
+    }
     if !(is_connected(st) && st.tun_active.load(Ordering::SeqCst)) {
         batch::set_bind(None);
-        return Ok(());
+        return Ok(generation);
     }
     let tun = rxvpn_core::xray::TUN_NAME;
     let idx = winsys::gateway_interface(tun).or_else(|| winsys::physical_interface(tun)).or(*st.phys_iface.lock().unwrap());
     match idx.and_then(winsys::iface_alias).filter(|a| !a.eq_ignore_ascii_case(tun)) {
         Some(alias) => {
             batch::set_bind(Some(alias));
-            Ok(())
+            Ok(generation)
         }
         None => Err(trs!("Не нашёл сетевую карту, через которую идёт интернет, — проверка пошла бы через текущий VPN и показала неправду. Отключись на минуту").into()),
     }
+}
+
+fn verify_probe_run(st: &AppState, generation: u64) -> Res<()> {
+    if st.gen.load(Ordering::SeqCst) != generation || (ARCH_V2 && kill_is_active(st)) {
+        return Err(trs!("Подключение изменилось во время проверки серверов. Повтори проверку.").into());
+    }
+    Ok(())
 }
 
 /// Сервера, которые Xray вообще согласен запустить (по одному, `xray run -test`).
@@ -1538,10 +1559,13 @@ fn spawn_monitor(app: AppHandle, info: RunInfo) {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let st = app1.state::<AppState>();
             if st.gen.load(Ordering::SeqCst) != info1.gen {
-                let _ = app1.emit("stats", Stats { up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, ping: None });
+                let _ = app1.emit("stats", Stats { generation: info1.gen, ..Stats::default() });
                 break;
             }
             let Some(v) = net::fetch_vars(&client, info1.metrics_port).await else { continue };
+            if st.gen.load(Ordering::SeqCst) != info1.gen {
+                continue;
+            }
             let active = st.active_tag.lock().unwrap().clone();
             let (mut us, mut ds) = (0, 0);
             let t = Instant::now();
@@ -1560,7 +1584,14 @@ fn spawn_monitor(app: AppHandle, info: RunInfo) {
                 last.insert(tag.clone(), (*u, *d, t));
             }
             let ping = Some(st.ping.load(Ordering::SeqCst)).filter(|p| *p > 0);
-            let _ = app1.emit("stats", Stats { up_speed: us, down_speed: ds, up_total, down_total, ping });
+            let sample = Stats { generation: info1.gen, up_speed: us, down_speed: ds, up_total, down_total, ping };
+            {
+                let mut live = st.live_stats.lock().unwrap();
+                if sample.generation >= live.generation {
+                    *live = sample.clone();
+                }
+            }
+            let _ = app1.emit("stats", sample);
             // Замеры «Авто» — в стабильность (новый замер — новое last_try).
             for (tag, id, _) in &info1.nodes {
                 if let Some(o) = v.observatory.get(tag).filter(|o| o.last_try > 0) {
@@ -1853,15 +1884,16 @@ async fn wl_find(app: &AppHandle, cur: &str) -> Option<(String, String)> {
     if !runner::xray_path(&st.paths.core).exists() || st.testing.swap(true, Ordering::SeqCst) {
         return None;
     }
+    let _busy = Busy(&st.testing);
+    let generation = probe_bind(&st).ok()?;
     let (nodes, mask, tweaks) = {
         let s = st.store.lock().unwrap();
         let nodes: Vec<_> = filter::checkable(&s).into_iter().filter(|n| n.id != cur).take(150).collect();
         (nodes, rxvpn_core::xray::finalmask(&s.settings), s.settings.node_tweaks.clone())
     };
-    let _ = probe_bind(&st);
     log(app, tr!("белые списки: ищу сервер, который пробивается (проверяю {})", nodes.len()));
     let r = batch::test_all(&st.paths.core, &nodes, mask, tweaks, |_| {}).await;
-    st.testing.store(false, Ordering::SeqCst);
+    verify_probe_run(&st, generation).ok()?;
     let (ms, id) = r.ok()?.into_iter().filter_map(|x| x.ms.map(|m| (m, x.id))).min()?;
     let n = nodes.iter().find(|n| n.id == id)?;
     {
@@ -3356,9 +3388,7 @@ fn toggle_mini(app: &AppHandle, at: tauri::PhysicalPosition<f64>) {
         if now_ms().saturating_sub(MINI_HIDDEN_AT.load(Ordering::SeqCst)) < 350 {
             return;
         }
-        place_mini(&w, at, W, H);
-        let _ = w.show();
-        let _ = w.set_focus();
+        show_mini(&w, at, W, H);
         return;
     }
     let mut b = tauri::WebviewWindowBuilder::new(app, "mini", tauri::WebviewUrl::App("mini.html".into()))
@@ -3375,11 +3405,7 @@ fn toggle_mini(app: &AppHandle, at: tauri::PhysicalPosition<f64>) {
         b = b.data_directory(d.clone());
     }
     match b.build() {
-        Ok(w) => {
-            place_mini(&w, at, W, H);
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
+        Ok(w) => show_mini(&w, at, W, H),
         Err(e) => {
             log(app, tr!("мини-окно не открылось: {e}"));
             show_main(app);
@@ -3387,22 +3413,28 @@ fn toggle_mini(app: &AppHandle, at: tauri::PhysicalPosition<f64>) {
     }
 }
 
-/// Над курсором у часов (панель задач обычно внизу), не вылезая за край экрана.
-fn place_mini(w: &tauri::WebviewWindow, at: tauri::PhysicalPosition<f64>, width: f64, height: f64) {
-    let scale = w.scale_factor().unwrap_or(1.0);
-    let (pw, ph) = (width * scale, height * scale);
-    let mut x = at.x - pw / 2.0;
-    let mut y = at.y - ph - 12.0 * scale;
-    if let Ok(Some(m)) = w.current_monitor().or_else(|_| w.primary_monitor()) {
-        let (mx, my) = (m.position().x as f64, m.position().y as f64);
-        let (mw, mh) = (m.size().width as f64, m.size().height as f64);
-        x = x.clamp(mx + 8.0, mx + mw - pw - 8.0);
-        if y < my + 8.0 {
-            y = at.y + 12.0 * scale; // панель задач сверху — открываем вниз
-        }
-        y = y.clamp(my + 8.0, my + mh - ph - 8.0);
+/// Размещаем на мониторе значка, внутри рабочей области.
+fn show_mini(w: &tauri::WebviewWindow, at: tauri::PhysicalPosition<f64>, width: f64, height: f64) {
+    let monitor = w.monitor_from_point(at.x, at.y).ok().flatten()
+        .or_else(|| w.current_monitor().ok().flatten())
+        .or_else(|| w.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let (mw, mh) = (area.size.width.max(1) as f64, area.size.height.max(1) as f64);
+        let (pw, ph) = ((width * scale).round().clamp(1.0, mw), (height * scale).round().clamp(1.0, mh));
+        let (left, top) = (area.position.x as f64, area.position.y as f64);
+        let x = (at.x - pw / 2.0).clamp(left, left + mw - pw);
+        let above = at.y - ph - 12.0 * scale;
+        let y = if above < top { at.y + 12.0 * scale } else { above };
+        let y = y.clamp(top, top + mh - ph);
+        let _ = w.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+        let _ = w.set_size(tauri::PhysicalSize::new(pw as u32, ph as u32));
     }
-    let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+    if w.show().is_ok() {
+        let _ = w.set_focus();
+        let _ = w.emit_to(w.label(), "mini-shown", ());
+    }
 }
 
 /// Мини-окно → «Открыть rxvpn»: прячем мини, показываем большое.
@@ -3841,6 +3873,15 @@ async fn get_view(st: State<'_, AppState>) -> Res<View> {
 }
 
 #[tauri::command]
+async fn get_mini_view(st: State<'_, AppState>) -> Res<MiniView> {
+    let generation = st.gen.load(Ordering::SeqCst);
+    let view = view(&st);
+    let live = st.live_stats.lock().unwrap();
+    let stats = (view.connected && live.generation == generation).then(|| live.clone());
+    Ok(MiniView { view, generation, stats })
+}
+
+#[tauri::command]
 fn get_log(st: State<'_, AppState>) -> Vec<String> {
     st.log_buf.lock().unwrap().iter().cloned().collect()
 }
@@ -4194,7 +4235,7 @@ async fn diag_apply(app: AppHandle, st: State<'_, AppState>, host: String, actio
 /// Netflix). Отдельный временный Xray: подключение и его правила не трогает.
 #[tauri::command]
 async fn check_services(app: AppHandle, st: State<'_, AppState>, id: String) -> Res<services::Report> {
-    probe_bind(&st)?;
+    let generation = probe_bind(&st)?;
     if !runner::xray_path(&st.paths.core).exists() {
         return Err(trs!("Ядро Xray не скачано").into());
     }
@@ -4208,6 +4249,7 @@ async fn check_services(app: AppHandle, st: State<'_, AppState>, id: String) -> 
         (node, rxvpn_core::xray::finalmask(&s.settings), s.settings.node_tweaks.clone())
     };
     let r = batch::check_services(&st.paths.core, &node, mask, &tweaks).await;
+    verify_probe_run(&st, generation)?;
     match &r {
         Ok(rep) => {
             let list: Vec<String> = rep
@@ -4239,7 +4281,7 @@ struct TweakPick {
 /// и запомнить первый рабочий (от самого безобидного к самому заметному).
 #[tauri::command]
 async fn pick_tweak(app: AppHandle, st: State<'_, AppState>, id: String) -> Res<TweakPick> {
-    probe_bind(&st)?;
+    let generation = probe_bind(&st)?;
     if !runner::xray_path(&st.paths.core).exists() {
         return Err(trs!("Ядро Xray не скачано").into());
     }
@@ -4250,6 +4292,7 @@ async fn pick_tweak(app: AppHandle, st: State<'_, AppState>, id: String) -> Res<
     let node = st.store.lock().unwrap().servers.iter().find(|n| n.id == id).cloned().ok_or(trs!("Сервер не найден"))?;
     log(&app, tr!("«{}»: подбираю обход — пробую варианты…", node.name));
     let results = batch::pick_tweak(&st.paths.core, &node).await?;
+    verify_probe_run(&st, generation)?;
     let chosen = results.iter().find(|r| r.ms.is_some()).cloned();
     let Some(c) = chosen else {
         log(&app, tr!("«{}»: ни один вариант не прошёл — сервер лежит или закрыт по IP", node.name));
@@ -4476,13 +4519,14 @@ async fn rename_group(app: AppHandle, st: State<'_, AppState>, old: String, name
 /// «Проверить все»: результаты приходят событием test-result по мере готовности.
 #[tauri::command]
 async fn test_all(app: AppHandle, st: State<'_, AppState>) -> Res<Vec<TestResult>> {
-    probe_bind(&st)?;
+    let generation = probe_bind(&st)?;
     if !runner::xray_path(&st.paths.core).exists() {
         return Err(trs!("Ядро Xray не скачано").into());
     }
     if st.testing.swap(true, Ordering::SeqCst) {
         return Err(trs!("Проверка уже идёт").into());
     }
+    let _busy = Busy(&st.testing);
     // Видимые и «мёртвые»: иначе мёртвый не воскрес бы никогда.
     let (nodes, mask, tweaks) = {
         let s = st.store.lock().unwrap();
@@ -4490,10 +4534,12 @@ async fn test_all(app: AppHandle, st: State<'_, AppState>) -> Res<Vec<TestResult
     };
     let app2 = app.clone();
     let r = batch::test_all(&st.paths.core, &nodes, mask, tweaks, move |r| {
-        let _ = app2.emit("test-result", r);
+        if verify_probe_run(&app2.state::<AppState>(), generation).is_ok() {
+            let _ = app2.emit("test-result", r);
+        }
     })
     .await;
-    st.testing.store(false, Ordering::SeqCst);
+    verify_probe_run(&st, generation)?;
     if let Ok(list) = &r {
         let mut t = st.last_test.lock().unwrap();
         t.clear();
@@ -4506,6 +4552,9 @@ async fn test_all(app: AppHandle, st: State<'_, AppState>) -> Res<Vec<TestResult
         save_stats(&st);
         let ok = list.iter().filter(|x| x.ms.is_some()).count();
         log(&app, tr!("проверка всех: работают {ok} из {}", list.len()));
+        if let Some(error) = list.iter().find_map(|x| x.error.as_deref()) {
+            log(&app, tr!("проверка всех: пример ошибки — {error}"));
+        }
         let mut ms: Vec<u64> = list.iter().filter_map(|x| x.ms).collect();
         ms.sort_unstable();
         let mid = ms.get(ms.len() / 2).map(|m| tr!(", медиана {m} мс")).unwrap_or_default();
@@ -4522,7 +4571,7 @@ async fn test_all(app: AppHandle, st: State<'_, AppState>) -> Res<Vec<TestResult
 /// в стабильность (stats.json) и в «Авто».
 #[tauri::command]
 async fn speed_all(app: AppHandle, st: State<'_, AppState>) -> Res<Vec<batch::SpeedTestResult>> {
-    probe_bind(&st)?;
+    let generation = probe_bind(&st)?;
     if !runner::xray_path(&st.paths.core).exists() {
         return Err(trs!("Ядро Xray не скачано").into());
     }
@@ -4543,9 +4592,12 @@ async fn speed_all(app: AppHandle, st: State<'_, AppState>) -> Res<Vec<batch::Sp
     log(&app, tr!("скорость всех: {} серверов, по {} за раз, до 3 МБ через каждый", nodes.len(), batch::SPEED_PARALLEL));
     let a = app.clone();
     let r = batch::speed_all(&st.paths.core, &nodes, mask, &tweaks, st.speed_all_cancel.clone(), move |x| {
-        let _ = a.emit("speed-all-result", x);
+        if verify_probe_run(&a.state::<AppState>(), generation).is_ok() {
+            let _ = a.emit("speed-all-result", x);
+        }
     })
     .await;
+    verify_probe_run(&st, generation)?;
     let list = match r {
         Ok(l) => l,
         Err(e) => {
@@ -4578,6 +4630,13 @@ async fn speed_all(app: AppHandle, st: State<'_, AppState>) -> Res<Vec<batch::Sp
         if skipped > 0 { tr!(", остановлено (не дошла очередь у {skipped})") } else { String::new() }
     );
     log(&app, tr!("скорость всех: {text}"));
+    if let Some((result, error)) = list.iter().find_map(|x| x.error.as_deref().map(|error| (x, error))) {
+        if result.ms.is_some() {
+            log(&app, tr!("скорость всех: задержка измерена, скачивание не удалось — {error}"));
+        } else {
+            log(&app, tr!("скорость всех: замер остановился до скачивания — {error}"));
+        }
+    }
     note_check(&st, trs!("скорость серверов"), text);
     changed(&app);
     Ok(list)
@@ -5009,13 +5068,9 @@ fn apply_autostart(st: &AppState, enabled: bool, as_admin: bool) -> Res<()> {
         return winsys::set_autostart(enabled, &line).map_err(|e| tr!("автозапуск: {e}"));
     }
     if ARCH_V2 {
-        // Keep the existing scheduler task for rollback. Do not create a second
-        // launcher or silently clear its counterpart in HKCU.
-        if rxvpn_core::autostart::present() {
-            if enabled {
-                return Ok(());
-            }
-            return Err(trs!("Отключи старую задачу автозапуска из v1 с правами администратора.").into());
+        // Отключённая задача v1 может оставаться в планировщике для отката.
+        if rxvpn_core::autostart::enabled()? {
+            return Err(trs!("Автозапуск: в Планировщике Windows ещё включена старая задача rxvpn → Autostart. Отключи её и снова сохрани настройки либо перезапусти rxVPN.").into());
         }
         return winsys::set_autostart(enabled, &line).map_err(|e| tr!("автозапуск: {e}"));
     }
@@ -5897,6 +5952,7 @@ pub fn run() {
         run: Mutex::new(None),
         active_tag: Mutex::new(None),
         ping: AtomicU64::new(0),
+        live_stats: Mutex::new(Stats::default()),
         last_test: Mutex::new(HashMap::new()),
         tun_active: AtomicBool::new(false),
         rules_only: AtomicBool::new(false),
@@ -6172,6 +6228,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_view,
+            get_mini_view,
             set_lang,
             set_sub_filter,
             set_list_filter,

@@ -12,6 +12,21 @@
 /// Папка и имя задачи в планировщике.
 pub const TASK_NAME: &str = r"rxvpn\Autostart";
 
+/// schtasks может вернуть XML в локальной кодировке. Теги и значения здесь ASCII.
+#[cfg(any(windows, test))]
+fn enabled_in_xml(output: &[u8]) -> Option<bool> {
+    let xml = String::from_utf8_lossy(output);
+    let settings = xml.split_once("<Settings>")?.1.split_once("</Settings>")?.0;
+    match settings.split_once("<Enabled>") {
+        None => Some(true), // значение по умолчанию в схеме планировщика
+        Some((_, tail)) => match tail.split_once("</Enabled>")?.0.trim() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+    }
+}
+
 /// Безопасно для XML: & < > " '.
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
@@ -152,6 +167,14 @@ mod imp {
     pub fn present() -> bool {
         schtasks().ok().and_then(|mut c| c.args(["/Query", "/TN", TASK_NAME]).output().ok()).is_some_and(|o| o.status.success())
     }
+
+    pub fn enabled() -> Result<bool, String> {
+        let out = schtasks()?.args(["/Query", "/TN", TASK_NAME, "/XML"]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        enabled_in_xml(&out.stdout).ok_or_else(|| trs!("Автозапуск: не удалось прочитать состояние старой задачи rxvpn.").into())
+    }
 }
 
 #[cfg(not(windows))]
@@ -169,13 +192,26 @@ mod imp {
     pub fn present() -> bool {
         false
     }
+    pub fn enabled() -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
-pub use imp::{install, present, remove, user_sid};
+pub use imp::{enabled, install, present, remove, user_sid};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_enabled_is_read_from_settings_not_triggers() {
+        let trigger = "<Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>";
+        for (settings, expected) in [("", Some(true)), ("<Enabled>true</Enabled>", Some(true)), ("<Enabled>\nfalse\n</Enabled>", Some(false)), ("<Enabled>0</Enabled>", Some(false)), ("<Enabled>unknown</Enabled>", None)] {
+            let xml = format!("<Task>{trigger}<Settings>{settings}</Settings></Task>");
+            assert_eq!(enabled_in_xml(xml.as_bytes()), expected);
+        }
+        assert_eq!(enabled_in_xml(b"unavailable"), None);
+    }
 
     #[test]
     fn task_xml_is_safe() {

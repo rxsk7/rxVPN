@@ -39,17 +39,20 @@
     update: q.get("upd") ? { version: "0.18.0", notes: q.get("upd") === "long" ? "Серверы из подписок с маскировкой sudoku и header-custom теперь подключаются (после обновления нажми «Обновить подписки»). На главной кнопка «Обновления» — проверить новую версию сейчас; сам rxvpn проверяет её каждые 3 часа." : "Состояние защиты на главной, kill switch переживает падение rxvpn" } : null,
   };
   const handlers = {};
+  let generation = 0;
+  let stats = null;
   const log = [
     "[rxvpn] запуск 0.12.0",
     on ? "[rxvpn] подключено: 🇳🇱 Нидерланды (VLESS · Reality)" : "[rxvpn] отключено",
   ];
   const answers = {
     get_view: () => view,
+    get_mini_view: () => ({ view, generation, stats: view.connected && stats?.generation === generation ? stats : null }),
     get_log: () => log,
     take_startup_action: () => null,
-    connect: () => new Promise((r) => setTimeout(() => { view.connected = true; view.active_id = view.selected; r(view); }, 4000)), // как настоящий: несколько секунд
-    disconnect: () => { view.connected = false; view.paused = false; view.pause_until = null; return view; },
-    pause_vpn: ({ minutes }) => { view.connected = false; view.paused = true; view.pause_until = minutes ? Math.floor(Date.now() / 1000) + minutes * 60 : null; return view; },
+    connect: () => new Promise((r) => setTimeout(() => { generation++; view.connected = true; view.active_id = view.selected; r(view); }, 4000)), // как настоящий: несколько секунд
+    disconnect: () => { generation++; view.connected = false; view.paused = false; view.pause_until = null; return view; },
+    pause_vpn: ({ minutes }) => { generation++; view.connected = false; view.paused = true; view.pause_until = minutes ? Math.floor(Date.now() / 1000) + minutes * 60 : null; return view; },
     vps_traffic: () => ({ by: { owner: [1e9, 9e9, false], aaaaaaaaaa: [2.1e9, 17.3e9, false], bbbbbbbbbb: [1.2e9, 9.6e9, true] } }),
     app_traffic: () => { const k = (Date.now() / 1000) % 1e4; return [["firefox.exe", 2.1e6, 48e6 + k * 9e4], ["Telegram.exe", 0.9e6, 12e6], ["steam.exe", 0.2e6, 3.4e6], ["svchost.exe", 0.1e6, 0.4e6]].map(([name, up, down]) => ({ name, up, down })); },
     // Мастер первого запуска (?state=empty → «Вставить из буфера»); ?wiz=dead — серверы не отвечают.
@@ -81,7 +84,8 @@
     setInterval(() => {
       t++;
       const down = Math.round(2.5e6 + Math.sin(t / 3) * 1.4e6 + Math.random() * 6e5);
-      for (const cb of handlers.stats || []) cb({ payload: { up_speed: Math.round(down / 9), down_speed: down, up_total: 31e6 + t * 3e5, down_total: 412e6 + t * down, ping: 42 } });
+      stats = { generation, up_speed: Math.round(down / 9), down_speed: down, up_total: 31e6 + t * 3e5, down_total: 412e6 + t * down, ping: 42 };
+      for (const cb of handlers.stats || []) cb({ payload: stats });
     }, 1000);
   }
 })();

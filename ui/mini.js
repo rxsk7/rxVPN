@@ -9,7 +9,8 @@ let connecting = false; // именно подключаемся (для GIF-л�
 let connectionError = "";
 let connectStage = "";
 let connSince = null;
-let ping = null;
+let generation = null;
+let liveStats = null;
 
 const isOn = () => !!V && (V.connected || V.zapret_active);
 
@@ -19,6 +20,13 @@ function fmtSpeed(n) {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return (i ? n.toFixed(1) : Math.round(n)) + " " + u[i];
 }
+
+function renderSpeed() {
+  const stats = V?.connected ? liveStats : null;
+  $("m-down").textContent = fmtSpeed(stats?.down_speed ?? 0);
+  $("m-up").textContent = fmtSpeed(stats?.up_speed ?? 0);
+}
+
 function clock(ms) {
   const s = Math.max(0, Math.floor(ms / 1000)), p = (x) => String(x).padStart(2, "0");
   return `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
@@ -63,6 +71,7 @@ function render() {
   $("m-name").textContent = V.connected && V.active_name ? V.active_name : name;
   $("m-meta").textContent = V.settings.zapret ? "" : sel && !V.auto ? sel.summary : "";
 
+  const ping = V.connected ? liveStats?.ping : null;
   let sub;
   if (busy) sub = (connecting && connectStage) || t("Подождите немного");
   else if (V.connected || V.zapret_active) sub = (ping ? t("{ms} мс", { ms: ping }) + " · " : "") + clock(Date.now() - connSince);
@@ -77,14 +86,18 @@ function render() {
   $("m-sub").title = connectionError;
   $("m-sub").classList.toggle("pending", busy && connecting);
   $("m-speed").classList.toggle("idle", !V.connected);
+  renderSpeed();
   $("m-pause").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));
 
   const mode = V.settings.zapret ? "zapret" : V.settings.tun ? "tun" : "proxy";
+  if (modeWant === mode) {
+    modeWant = null;
+    clearTimeout(modeTimer);
+  }
   for (const b of document.querySelectorAll("#m-mode button")) {
     b.classList.toggle("active", b.dataset.mode === (modeWant || mode));
-    b.disabled = busy;
+    b.disabled = busy || modeWant !== null;
   }
-  if (modeWant === mode) modeWant = null;
 
   const tg = V.tg || {};
   $("m-tg-chk").checked = !!V.settings.tg_proxy;
@@ -99,14 +112,16 @@ function render() {
 
 // Режим: тем же путём, что меню трея (Rust сам сохранит и переподключит; нужны права — спросит большое окно).
 let modeWant = null; // нажатый режим — подсвечен сразу, пока Rust переключает
+let modeTimer;
 for (const b of document.querySelectorAll("#m-mode button")) {
   b.onclick = async () => {
-    if (busy || !V || b.classList.contains("active")) return;
+    if (busy || modeWant || !V || b.classList.contains("active")) return;
     modeWant = b.dataset.mode;
     render();
+    modeTimer = setTimeout(() => { modeWant = null; render(); refresh(); }, 8000);
     try { await invoke("mini_mode", { mode: b.dataset.mode }); }
-    catch { modeWant = null; await refresh(); }
-    setTimeout(() => { if (modeWant) { modeWant = null; refresh(); } }, 8000); // не дождались — показать как есть
+    catch { clearTimeout(modeTimer); modeWant = null; render(); }
+    await refresh();
   };
 }
 
@@ -122,10 +137,11 @@ async function tgOpen() {
 }
 $("m-tg-chk").onchange = async (e) => {
   const on = e.target.checked;
-  try { V = await invoke("tg_set", { on, cf: !!V.settings.tg_cf }); }
+  if (!V) return;
+  try { await invoke("tg_set", { on, cf: !!V.settings.tg_cf }); }
   catch { await refresh(); return invoke("show_main_window"); }
-  render();
-  if (on && V.tg && V.tg.running && !linked) await tgOpen();
+  await refresh();
+  if (on && V.tg?.running && !linked) await tgOpen();
 };
 $("m-tg-open").onclick = () => tgOpen();
 function hhmm(unix) {
@@ -134,18 +150,29 @@ function hhmm(unix) {
 }
 $("m-pause").onclick = async () => {
   if (busy) return;
-  try { V = await invoke("pause_vpn", { minutes: 15 }); } catch { await refresh(); }
-  render();
+  try { await invoke("pause_vpn", { minutes: 15 }); } catch {}
+  await refresh();
 };
 
 let viewRequest = 0;
+let ready = false;
 async function refresh() {
   const request = ++viewRequest;
-  let view;
-  try { view = await invoke("get_view"); } catch { return; }
+  const previousStats = liveStats;
+  let snapshot;
+  try { snapshot = await invoke("get_mini_view"); } catch { return; }
   if (request !== viewRequest) return;
-  V = view;
+  const newConnection = snapshot.generation !== generation;
+  if (newConnection) connSince = null;
+  generation = snapshot.generation;
+  V = snapshot.view;
+  // Событие скорости могло прийти уже после запроса снимка.
+  if (newConnection || !V.connected || liveStats === previousStats) liveStats = snapshot.stats;
   render();
+  if (!ready) {
+    ready = true;
+    invoke("smoke_ready", { keys: Object.keys(V).length, welcome: false }).catch(() => {});
+  }
 }
 
 $("btn-connect").onclick = async () => {
@@ -159,30 +186,26 @@ $("btn-connect").onclick = async () => {
   busy = true;
   render();
   try {
-    V = await invoke(isOn() ? "disconnect" : "connect");
-    ++viewRequest;
+    await invoke(isOn() ? "disconnect" : "connect");
   }
   catch (error) {
     if (String(error) === "NEED_ADMIN") invoke("show_main_window");
     else connectionError = String(error);
-    refresh();
   }
-  finally { busy = false; connecting = false; render(); }
+  finally { await refresh(); busy = false; connecting = false; render(); }
 };
 $("m-open").onclick = () => invoke("show_main_window");
 $("m-server").onclick = () => invoke("show_main_window");
 
 listen("state-changed", () => { connectionError = ""; refresh(); });
+listen("mini-shown", refresh);
 listen("connect-stage", ({ payload }) => { if (connecting) { connectStage = payload; render(); } });
-listen("stats", (e) => {
-  const s = e.payload;
-  $("m-down").textContent = fmtSpeed(s.down_speed || 0);
-  $("m-up").textContent = fmtSpeed(s.up_speed || 0);
-  ping = s.ping ?? null;
+listen("stats", ({ payload }) => {
+  if (!V?.connected || payload.generation !== generation) return;
+  liveStats = payload;
+  renderSpeed();
 });
-// Окно показали снова — свежее состояние (пока было скрыто, подключение могли поменять из трея).
+// Обычное событие браузера служит запасным сигналом для WebView.
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (V && connSince && !document.hidden) render(); }, 1000);
-refresh().then(() => {
-  if (V) invoke("smoke_ready", { keys: Object.keys(V).length, welcome: false }).catch(() => {});
-});
+refresh();
