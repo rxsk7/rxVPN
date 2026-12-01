@@ -34,7 +34,7 @@ webpki-roots = "1"
 # x25519 для Reality, затирание паролей в памяти.
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3"
-curve25519-dalek = "5"
+curve25519-dalek = "5.1"
 zeroize = { version = "1", features = ["serde"] }
 # Pin the upstream SQLite compatibility fix until a crates.io release includes it.
 arti-client = { git = "https://gitlab.torproject.org/tpo/core/arti.git", rev = "7f66c4735b92a8e387b81126049ae60053f581de", default-features = false, features = ["tokio", "rustls", "onion-service-client"], optional = true }
