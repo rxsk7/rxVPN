@@ -269,6 +269,9 @@ dialog { max-height: 92vh; }
 
 /* ---------- сервера ---------- */
 .servers { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; width: 100%; max-width: 980px; margin: 0 auto; }
+.server-pane { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+#server-pane-catalog .group { display: grid; gap: 10px; align-content: start; justify-items: start; overflow: auto; }
+#server-pane-catalog .nav-list { width: 100%; }
 /* Режим Zapret: сервера не участвуют — приглушаем (выбрать по-прежнему можно). */
 .servers.muted-mode .list, .servers.muted-mode .list-head { opacity: .45; transition: opacity .2s; }
 .import { display: flex; gap: 10px; align-items: stretch; }

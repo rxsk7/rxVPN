@@ -135,6 +135,22 @@ const ROUTE_HINT = {
 // ---------- вкладки ----------
 const PAGES = ["home", "servers", "routes", "bypass", "updates", "more"];
 let page = "home";
+function showServerPane(catalog) {
+  for (const [pane, button, visible] of [
+    ["server-pane-mine", "btn-server-mine", !catalog],
+    ["server-pane-catalog", "btn-server-catalog", catalog],
+  ]) {
+    $(pane).classList.toggle("hidden", !visible);
+    $(button).classList.toggle("active", visible);
+    $(button).setAttribute("aria-pressed", String(visible));
+  }
+}
+$("btn-server-mine").onclick = () => showServerPane(false);
+$("btn-server-catalog").onclick = () => showServerPane(true);
+$("btn-catalog-import").onclick = () => {
+  showServerPane(false);
+  $("import-text").focus();
+};
 function showPage(p, readUpdate = true) {
   if (!PAGES.includes(p)) p = "home";
   page = p;
@@ -146,6 +162,7 @@ function showPage(p, readUpdate = true) {
     lg.scrollTop = 0; // новые строки — сверху
   }
   if (p === "updates" && readUpdate) invoke("update_status").then(showUpd).catch(() => {});
+  if (p === "servers") showServerPane(false);
   store("page", p);
 }
 document.querySelectorAll("#tabs button").forEach((b) => (b.onclick = () => showPage(b.dataset.page)));

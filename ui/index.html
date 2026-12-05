@@ -228,35 +228,53 @@
     <!-- Сервера -->
     <section class="page" data-page="servers">
       <div class="card servers">
-        <div class="import">
-          <textarea id="import-text" rows="2" spellcheck="false"
-            placeholder="Вставь ссылку: vless:// vmess:// trojan:// ss:// hy2:// или https://ссылка-на-подписку — можно несколько строк"></textarea>
-          <div class="import-actions">
-            <button class="ghost" id="btn-paste">Из буфера</button>
-            <button class="primary" id="btn-add">Добавить</button>
+        <div class="seg" id="server-sections">
+          <button type="button" class="active" id="btn-server-mine" aria-pressed="true" aria-controls="server-pane-mine">Мои серверы</button>
+          <button type="button" id="btn-server-catalog" aria-pressed="false" aria-controls="server-pane-catalog">Серверы rxVPN</button>
+        </div>
+        <div class="server-pane" id="server-pane-mine">
+          <div class="import">
+            <textarea id="import-text" rows="2" spellcheck="false"
+              placeholder="Вставь ссылку: vless:// vmess:// trojan:// ss:// hy2:// или https://ссылка-на-подписку — можно несколько строк"></textarea>
+            <div class="import-actions">
+              <button class="ghost" id="btn-paste">Из буфера</button>
+              <button class="primary" id="btn-add">Добавить</button>
+            </div>
           </div>
-        </div>
 
-        <div class="vps-head">
-          <span class="label">Мои VPS</span>
-          <button class="ghost small" id="btn-vps-new" title="rxvpn сам поставит VPN на твой VPS по SSH">+ Свой сервер</button>
-        </div>
-        <div class="vps-list" id="vps-list"></div>
-
-        <div class="list-head">
-          <span class="label">Сервера <span class="count" id="count">0</span></span>
-          <div class="list-tools">
-            <button class="ghost small" id="btn-test" title="Реальная задержка каждого сервера">Проверить все</button>
-            <button class="ghost small" id="btn-fastest" title="Подключиться к самому быстрому из проверенных">Самый быстрый</button>
-            <button class="ghost small" id="btn-speed-all" title="Скорость каждого сервера: 3 МБ с Cloudflare через каждый">Скорость всех</button>
-            <button class="ghost small toggle" id="btn-sort" title="Сортировать: по задержке, потом по скорости">⇅</button>
-            <button class="ghost small toggle" id="btn-filters" title="Скрыть мёртвые и дубли; страны и слова — кнопкой «Фильтр» у подписки">Фильтры</button>
-            <button class="ghost small toggle hidden" id="btn-hidden" title="Показать сервера, скрытые фильтрами"></button>
-            <button class="ghost small" id="btn-update-subs" title="Обновить подписки">↻</button>
+          <div class="vps-head">
+            <span class="label">Мои VPS</span>
+            <button class="ghost small" id="btn-vps-new" title="rxvpn сам поставит VPN на твой VPS по SSH">+ Свой сервер</button>
           </div>
-        </div>
+          <div class="vps-list" id="vps-list"></div>
 
-        <div class="list" id="server-list"></div>
+          <div class="list-head">
+            <span class="label">Сервера <span class="count" id="count">0</span></span>
+            <div class="list-tools">
+              <button class="ghost small" id="btn-test" title="Реальная задержка каждого сервера">Проверить все</button>
+              <button class="ghost small" id="btn-fastest" title="Подключиться к самому быстрому из проверенных">Самый быстрый</button>
+              <button class="ghost small" id="btn-speed-all" title="Скорость каждого сервера: 3 МБ с Cloudflare через каждый">Скорость всех</button>
+              <button class="ghost small toggle" id="btn-sort" title="Сортировать: по задержке, потом по скорости">⇅</button>
+              <button class="ghost small toggle" id="btn-filters" title="Скрыть мёртвые и дубли; страны и слова — кнопкой «Фильтр» у подписки">Фильтры</button>
+              <button class="ghost small toggle hidden" id="btn-hidden" title="Показать сервера, скрытые фильтрами"></button>
+              <button class="ghost small" id="btn-update-subs" title="Обновить подписки">↻</button>
+            </div>
+          </div>
+
+          <div class="list" id="server-list"></div>
+        </div>
+        <div class="server-pane hidden" id="server-pane-catalog">
+          <article class="group" aria-labelledby="gemini-server-title">
+            <div class="nav-list">
+              <div class="nav-row">
+                <strong id="gemini-server-title">Gemini</strong>
+                <span class="nav-meta">Готовится</span>
+              </div>
+            </div>
+            <p class="hint">Сервер для веб-версии Gemini и входа в Google. После запуска доступ будет выдаваться по подписке через Telegram-бота rxVPN.</p>
+            <button type="button" class="ghost small" id="btn-catalog-import">Импортировать подписку</button>
+          </article>
+        </div>
       </div>
     </section>
 
@@ -375,6 +393,7 @@
           </div>
           <p class="hint hidden" id="wn-available"></p>
           <h3>0.21.3</h3>
+          <button class="wn-row" data-go="servers:btn-server-catalog"><span>0.21.3: раздел «Серверы rxVPN» с карточкой Gemini</span><span class="nav-meta">Сервера ›</span></button>
           <button class="wn-row" data-go="servers:btn-filters"><span>0.21.3: проверка Gemini и других сервисов на нескольких серверах</span><span class="nav-meta">Сервера → Фильтры ›</span></button>
           <button class="wn-row" data-go="more:btn-settings"><span>0.21.3: автоподключение TUN и zapret через службу при входе в Windows</span><span class="nav-meta">Ещё → Настройки ›</span></button>
           <button class="wn-row" data-go="more:btn-settings"><span>0.21.3: зашифрованные бэкапы и подтверждение загрузки HTTP-подписок</span><span class="nav-meta">Ещё → Настройки ›</span></button>
