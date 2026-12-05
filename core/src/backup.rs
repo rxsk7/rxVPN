@@ -66,6 +66,9 @@ pub fn parse(text: &str) -> Result<Restored, String> {
         notes.push(trs!("«Пускать устройства из домашней сети» выключено — включи сам в настройках, если нужно").into());
     }
     validate_settings(&store.settings).map_err(|e| tr!("в бэкапе неправильные настройки: {e}"))?;
+    for sub in &mut store.subscriptions {
+        sub.http_access = Default::default();
+    }
 
     let mut seen = std::collections::HashSet::new();
     let before = store.servers.len();
@@ -103,12 +106,15 @@ mod tests {
         let mut s = Store::default();
         s.import_links("vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.2.3.4:443?type=tcp&security=reality&pbk=K&sni=a.com#NL");
         s.add_subscription("Моя", "https://sub.example.com/x");
+        s.add_subscription("HTTP", "http://sub.example.com/y");
+        s.subscriptions[1].http_access = crate::store::HttpSubscriptionAccess::AllowedWithHwid;
         s.settings.block_ads = true;
         s.settings.allow_lan = true;
         let text = export(&s, "0.4.0", 1_793_350_000);
         let r = parse(&text).unwrap();
         assert_eq!(r.store.servers.len(), 1);
-        assert_eq!(r.store.subscriptions.len(), 1);
+        assert_eq!(r.store.subscriptions.len(), 2);
+        assert!(r.store.subscriptions[1].needs_http_consent());
         assert!(r.store.settings.block_ads);
         assert!(!r.store.settings.allow_lan, "LAN не включаем молча");
         assert_eq!(r.notes.len(), 1);

@@ -13,7 +13,23 @@ const READ_MAX: usize = 1 << 20;
 /// Сервис: ключ, название, его сайты (для правила «через этот сервер»).
 pub const SERVICES: &[(&str, &str, &[&str])] = &[
     ("chatgpt", "ChatGPT", &["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com"]),
-    ("gemini", "Gemini", &["gemini.google.com", "bard.google.com", "aistudio.google.com", "generativelanguage.googleapis.com"]),
+    (
+        "gemini",
+        "Gemini",
+        &[
+            "gemini.google.com",
+            "bard.google.com",
+            "aistudio.google.com",
+            "generativelanguage.googleapis.com",
+            "full:gemini.app.google",
+            "full:gemini.gstatic.com",
+            "full:geminiweb-pa.clients6.google.com",
+            "full:accounts.google.com",
+            "full:ogs.google.com",
+            "full:www.gstatic.com",
+            "full:ssl.gstatic.com",
+        ],
+    ),
     (
         "youtube",
         "YouTube Premium",
@@ -109,12 +125,35 @@ pub fn judge_chatgpt(api: Option<&str>, ios: Option<&str>) -> (Option<bool>, Str
     }
 }
 
-pub fn judge_gemini(page: Option<&str>) -> (Option<bool>, String) {
-    match page {
-        None => (None, trs!("не ответил").into()),
-        Some(p) if p.contains("45631641,null,true") => (Some(true), trs!("работает").into()),
-        Some(_) => (Some(false), trs!("недоступен в этой стране").into()),
+fn judge_gemini(page: Option<(u16, &str, &str)>, sign_in: Option<(u16, &str, &str)>) -> (Option<bool>, String) {
+    let Some((status, url, body)) = page else { return (None, trs!("не ответил").into()) };
+    if !reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("gemini.google.com")) {
+        return (None, trs!("не понять по странице").into());
     }
+    if matches!(status, 403 | 429) {
+        return (Some(false), tr!("Gemini отклонил запрос (HTTP {status})"));
+    }
+    if status != 200 {
+        return (None, tr!("ответ {}", status));
+    }
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("gemini is not available in your country") || lower.contains("gemini isn't available in your country") {
+        return (Some(false), trs!("недоступен в этой стране").into());
+    }
+    if !body.contains("45631641,null,true") {
+        return (None, trs!("не понять по странице").into());
+    }
+
+    let Some((status, url, body)) = sign_in else { return (None, trs!("страница входа Google не ответила").into()) };
+    if reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("accounts.google.com")) {
+        if matches!(status, 403 | 429) {
+            return (Some(false), tr!("Google отклонил запрос к странице входа (HTTP {status})"));
+        }
+        if status == 200 && (body.contains("identifierId") || body.contains("gaia_loginform")) {
+            return (Some(true), trs!("Gemini и страница входа доступны").into());
+        }
+    }
+    (None, trs!("доступ к странице входа Google не подтверждён").into())
 }
 
 pub fn judge_youtube(page: Option<&str>) -> (Option<bool>, String) {
@@ -159,32 +198,61 @@ pub fn judge_netflix(a: Option<(u16, &str)>, b: Option<(u16, &str)>) -> (Option<
     }
 }
 
-/// Проверить всё через прокси `proxy` (socks5h://127.0.0.1:порт временного Xray).
+async fn probe_service(c: &reqwest::Client, key: &'static str, name: &'static str) -> ServiceResult {
+    let (ok, detail) = match key {
+        "chatgpt" => {
+            let api = get(
+                c,
+                "https://api.openai.com/compliance/cookie_requirements",
+                &[("authorization", "Bearer null"), ("origin", "https://platform.openai.com"), ("referer", "https://platform.openai.com/")],
+            );
+            let ios = get(c, "https://ios.chat.openai.com/", &[]);
+            let (api, ios) = tokio::join!(api, ios);
+            judge_chatgpt(api.as_ref().map(|x| x.2.as_str()), ios.as_ref().map(|x| x.2.as_str()))
+        }
+        "gemini" => {
+            let (page, sign_in) = tokio::join!(
+                get(c, "https://gemini.google.com/", &[]),
+                get(c, "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2F", &[]),
+            );
+            judge_gemini(
+                page.as_ref().map(|(code, url, body)| (*code, url.as_str(), body.as_str())),
+                sign_in.as_ref().map(|(code, url, body)| (*code, url.as_str(), body.as_str())),
+            )
+        }
+        "youtube" => judge_youtube(get(c, "https://www.youtube.com/premium", &[]).await.as_ref().map(|x| x.2.as_str())),
+        "netflix" => {
+            let (a, b) = tokio::join!(get(c, "https://www.netflix.com/title/81280792", &[]), get(c, "https://www.netflix.com/title/70143836", &[]));
+            judge_netflix(a.as_ref().map(|x| (x.0, x.2.as_str())), b.as_ref().map(|x| (x.0, x.2.as_str())))
+        }
+        _ => (None, trs!("не ответил").into()),
+    };
+    ServiceResult { key, name, ok, detail }
+}
+
+async fn probe_services(c: &reqwest::Client, keys: &[&str]) -> Vec<ServiceResult> {
+    futures_util::future::join_all(
+        SERVICES.iter()
+            .filter(|(key, _, _)| keys.contains(key))
+            .map(|&(key, name, _)| probe_service(c, key, name)),
+    ).await
+}
+
+/// Проверить только выбранные сервисы через временный Xray.
+pub(crate) async fn probe_selected(proxy: &str, keys: &[&str]) -> Vec<ServiceResult> {
+    let Some(c) = client(proxy) else { return Vec::new() };
+    probe_services(&c, keys).await
+}
+
+/// Проверить всё и узнать страну через прокси в окне одного сервера.
 pub async fn probe(proxy: &str) -> Report {
     let Some(c) = client(proxy) else { return Report::default() };
-    let trace = async { get(&c, "https://www.cloudflare.com/cdn-cgi/trace", &[]).await };
-    let chatgpt = async {
-        let api = get(
-            &c,
-            "https://api.openai.com/compliance/cookie_requirements",
-            &[("authorization", "Bearer null"), ("origin", "https://platform.openai.com"), ("referer", "https://platform.openai.com/")],
-        );
-        let ios = get(&c, "https://ios.chat.openai.com/", &[]);
-        let (api, ios) = tokio::join!(api, ios);
-        judge_chatgpt(api.as_ref().map(|x| x.2.as_str()), ios.as_ref().map(|x| x.2.as_str()))
-    };
-    let gemini = async { judge_gemini(get(&c, "https://gemini.google.com/", &[]).await.as_ref().map(|x| x.2.as_str())) };
-    let youtube = async { judge_youtube(get(&c, "https://www.youtube.com/premium", &[]).await.as_ref().map(|x| x.2.as_str())) };
-    let netflix = async {
-        let (a, b) = tokio::join!(get(&c, "https://www.netflix.com/title/81280792", &[]), get(&c, "https://www.netflix.com/title/70143836", &[]));
-        judge_netflix(a.as_ref().map(|x| (x.0, x.2.as_str())), b.as_ref().map(|x| (x.0, x.2.as_str())))
-    };
-    let (trace, chatgpt, gemini, youtube, netflix) = tokio::join!(trace, chatgpt, gemini, youtube, netflix);
+    let keys: Vec<&str> = SERVICES.iter().map(|x| x.0).collect();
+    let (trace, services) = tokio::join!(
+        get(&c, "https://www.cloudflare.com/cdn-cgi/trace", &[]),
+        probe_services(&c, &keys),
+    );
     let (ip, country) = trace.map(|t| parse_trace(&t.2)).unwrap_or_default();
-    let mut services = Vec::new();
-    for ((key, name, _), (ok, detail)) in SERVICES.iter().zip([chatgpt, gemini, youtube, netflix]) {
-        services.push(ServiceResult { key, name, ok, detail });
-    }
     let country_name = crate::checks::country_ru(&country).map(str::to_string).unwrap_or_else(|| country.clone());
     let flag = crate::checks::flag(&country);
     Report { ip, country, country_name, flag, services }
@@ -201,8 +269,6 @@ mod tests {
         assert_eq!(judge_chatgpt(Some("{\"cookie_requirements\":1}"), Some("<html>ok</html>")).0, Some(true));
         assert_eq!(judge_chatgpt(Some("{\"error\":\"unsupported_country\"}"), Some("Please disable VPN")).0, Some(false));
         assert_eq!(judge_chatgpt(None, Some("x")).0, None);
-        assert_eq!(judge_gemini(Some("...45631641,null,true...")).0, Some(true));
-        assert_eq!(judge_gemini(Some("<html>")).0, Some(false));
         let (ok, d) = judge_youtube(Some("\"INNERTUBE_CONTEXT_GL\":\"NL\" ... Ad-free videos"));
         assert_eq!((ok, d.as_str()), (Some(true), "работает (регион NL)"));
         assert_eq!(judge_youtube(Some("Premium is not available in your country")).0, Some(false));
@@ -212,5 +278,23 @@ mod tests {
         assert!(service_sites("nope").is_none());
         assert!(allowed_host("www.netflix.com") && allowed_host("chatgpt.com.") && allowed_host("CONSENT.GOOGLE.COM"));
         assert!(!allowed_host("evilnetflix.com") && !allowed_host("127.0.0.1") && !allowed_host("netflix.com.evil.io"));
+    }
+
+    #[test]
+    fn gemini_probe_checks_service_and_google_sign_in() {
+        let gemini = "https://gemini.google.com/";
+        let accounts = "https://accounts.google.com/v3/signin/identifier";
+        let page = Some((200, gemini, "...45631641,null,true..."));
+        let sign_in = Some((200, accounts, r#"<input id="identifierId">"#));
+
+        assert_eq!(judge_gemini(page, sign_in).0, Some(true));
+        assert_eq!(judge_gemini(page, None).0, None);
+        assert_eq!(judge_gemini(page, Some((200, accounts, "<html>"))).0, None);
+        assert_eq!(judge_gemini(page, Some((200, gemini, "identifierId"))).0, None);
+        assert_eq!(judge_gemini(page, Some((429, accounts, ""))).0, Some(false));
+        assert_eq!(judge_gemini(Some((403, gemini, "")), sign_in).0, Some(false));
+        assert_eq!(judge_gemini(Some((503, gemini, "")), sign_in).0, None);
+        assert_eq!(judge_gemini(Some((200, gemini, "<html>")), sign_in).0, None);
+        assert_eq!(judge_gemini(Some((200, gemini, "Gemini isn't available in your country")), sign_in).0, Some(false));
     }
 }

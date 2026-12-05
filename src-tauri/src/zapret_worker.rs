@@ -246,13 +246,16 @@ pub(crate) fn ready(client: &Client) -> bool {
     matches!(exchange(client, Request::Ready), Ok(Ok(0)))
 }
 
-pub(crate) fn connect() -> Result<Client, String> {
+pub(crate) fn connect(service_only: bool) -> Result<Client, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    connect_to(&exe)
+    connect_to(&exe, service_only)
 }
 
-pub(super) fn connect_to(exe: &Path) -> Result<Client, String> {
+pub(super) fn connect_to(exe: &Path, service_only: bool) -> Result<Client, String> {
     let service = crate::worker_service::installed()?;
+    if !service && service_only {
+        return Err(trs!("Для автоподключения TUN и zapret установи службу в настройках rxVPN.").into());
+    }
     if !service && !winsys::is_admin() && winsys::uac_enabled() == Some(false) {
         return Err(trs!("Windows не выдала права помощнику: UAC выключен, а окно rxvpn запущено с ограниченными правами. Для TUN и zapret включи UAC и перезагрузи Windows.").into());
     }
@@ -325,6 +328,7 @@ pub(super) fn connect_to(exe: &Path) -> Result<Client, String> {
             &id,
             std::process::id(),
             &expected,
+            !service_only,
         )?)
     } else {
         winsys::run_as_admin_exe(if installed { &expected } else { exe }, &flags)?;
@@ -920,7 +924,7 @@ mod tests {
         assert!(!winsys::is_admin());
         assert_eq!(winsys::uac_enabled(), Some(false));
         let started = Instant::now();
-        let result = connect_to(&std::env::current_exe().unwrap());
+        let result = connect_to(&std::env::current_exe().unwrap(), false);
         assert!(result.unwrap_err().contains("UAC"));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -929,7 +933,7 @@ mod tests {
     #[ignore = "requires the packaged Windows exe and approval for its elevated worker"]
     fn packaged_worker_rejects_invalid_requests() {
         let exe = PathBuf::from(std::env::var_os("RXVPN_ARCH_V2_QA_EXE").unwrap());
-        let client = connect_to(&exe).unwrap();
+        let client = connect_to(&exe, false).unwrap();
         assert!(ready(&client));
         assert!(matches!(
             exchange(&client, Request::DnsRefresh),

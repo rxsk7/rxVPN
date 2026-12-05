@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
@@ -277,6 +278,62 @@ pub async fn check_services(core_dir: &Path, node: &Node, mask: Option<Value>, t
         return Err(trs!("Сервер не ответил — проверь его задержку").into());
     }
     Ok(report)
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceScanResult {
+    pub id: String,
+    pub services: Vec<crate::services::ServiceResult>,
+    pub error: Option<String>,
+}
+
+/// Отдельный Xray на группу серверов. Кривой конфиг из подписки изолируем,
+/// деля группу, чтобы остальные серверы всё равно проверились.
+pub async fn check_services_batch(
+    core_dir: &Path,
+    nodes: &[Node],
+    keys: &[&str],
+    mask: Option<&Value>,
+    tweaks: &Tweaks,
+    mut on_result: impl FnMut(ServiceScanResult) -> Result<(), String>,
+) -> Result<(), String> {
+    const PARALLEL: usize = 6;
+    const GROUP_SIZE: usize = 48;
+    let mut groups: std::collections::VecDeque<_> = nodes.chunks(GROUP_SIZE).collect();
+    while let Some(group) = groups.pop_front() {
+        let pairs: Vec<_> = group.iter().zip(free_ports(group.len())?).collect();
+        let mut cfg = test_config(&pairs, mask, tweaks);
+        cfg["log"]["loglevel"] = serde_json::json!("warning"); // Xray сообщит о готовности портов.
+        let _proc = match XrayProcess::start(core_dir, &serde_json::to_vec(&cfg).unwrap(), |_| {}, || {}) {
+            Ok(proc) => proc,
+            Err(_) if group.len() > 1 => {
+                let (first, rest) = group.split_at(group.len() / 2);
+                groups.push_front(rest);
+                groups.push_front(first);
+                continue;
+            }
+            Err(e) => {
+                on_result(ServiceScanResult { id: group[0].id.clone(), services: Vec::new(), error: Some(short_core_error(&e)) })?;
+                continue;
+            }
+        };
+        let mut pending = pairs.into_iter();
+        let mut checks = FuturesUnordered::new();
+        loop {
+            while checks.len() < PARALLEL {
+                let Some((node, port)) = pending.next() else { break };
+                let id = node.id.clone();
+                checks.push(async move {
+                    let proxy = format!("socks5h://127.0.0.1:{port}");
+                    let services = crate::services::probe_selected(&proxy, keys).await;
+                    ServiceScanResult { id, services, error: None }
+                });
+            }
+            let Some(result) = checks.next().await else { break };
+            on_result(result)?;
+        }
+    }
+    Ok(())
 }
 
 /// Один вариант «Подобрать обход» и его результат.

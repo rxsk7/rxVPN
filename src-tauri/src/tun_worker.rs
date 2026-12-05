@@ -315,7 +315,7 @@ mod tests {
     fn packaged_tun_opens_adapter() {
         use crate::zapret_worker::{connect_to, tun_prepare, RemoteRun};
         let exe = std::path::PathBuf::from(std::env::var_os("RXVPN_ARCH_V2_QA_EXE").unwrap());
-        let client = connect_to(&exe).unwrap();
+        let client = connect_to(&exe, false).unwrap();
         tun_prepare(&client, false, true, false).unwrap();
         let mut profile = profile();
         profile.rules_only = false;

@@ -109,7 +109,7 @@ pub(crate) fn start(app: &AppHandle, minutes: u32) -> Res<()> {
                 return changed(&app); // человек уже подключился сам
             }
             notify(&app, trs!("Пауза закончилась"), trs!("rxvpn снова подключается"));
-            connect_in_background(app.clone(), true, false);
+            connect_in_background(app.clone(), false, false);
             changed(&app);
         });
     }

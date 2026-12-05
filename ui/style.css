@@ -558,6 +558,14 @@ dialog::backdrop { background: rgba(0, 0, 0, .32); backdrop-filter: blur(2px); }
 .svc-list li { grid-template-columns: 18px 130px minmax(0, 1fr) auto; align-items: center; }
 .svc-list button { padding: 3px 9px; font-size: 12px; }
 .svc-on { color: var(--green); font-size: 12px; }
+.filter-services { display: grid; gap: 8px; }
+.filter-services .grid2 { gap: 6px 16px; }
+.filter-services .hint { margin: 0; }
+.filter-service-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.filter-service-results { max-height: 28vh; overflow: auto; }
+.filter-service-results summary { padding: 5px 0; cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.filter-service-results .ss-row { width: 100%; }
+.filter-service-results .ss-row > span:first-child { overflow-wrap: anywhere; min-width: 0; }
 .ss-list { display: flex; flex-direction: column; gap: 2px; max-height: 36vh; overflow: auto; }
 .ss-row { display: flex; justify-content: space-between; gap: 10px; text-align: left; }
 .ss-row .nav-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

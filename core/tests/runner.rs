@@ -744,6 +744,63 @@ fn check_services_plumbing() {
     }
 }
 
+#[test]
+#[ignore]
+fn service_scan_routes_only_requested_services() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(dir) = xray_dir() else { return };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut nodes = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut node = parse_link(&format!("trojan://test@127.0.0.1:{port}")).unwrap();
+            node.raw = Some(serde_json::json!({ "outbounds": [{
+                "tag": "proxy", "protocol": "socks",
+                "settings": { "servers": [{ "address": "127.0.0.1", "port": port }] },
+            }] }));
+            nodes.push(node);
+            peers.push(tokio::spawn(async move {
+                let mut hosts = std::collections::BTreeSet::new();
+                while hosts.len() < 2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), 5);
+                    let count = socket.read_u8().await.unwrap() as usize;
+                    socket.read_exact(&mut vec![0; count]).await.unwrap();
+                    socket.write_all(&[5, 0]).await.unwrap();
+                    let mut request = [0; 5];
+                    socket.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request[..4], &[5, 1, 0, 3]);
+                    let mut host = vec![0; request[4] as usize];
+                    socket.read_exact(&mut host).await.unwrap();
+                    assert_eq!(socket.read_u16().await.unwrap(), 443);
+                    hosts.insert(String::from_utf8(host).unwrap());
+                    socket.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                }
+                hosts
+            }));
+        }
+
+        let mut checked = std::collections::BTreeSet::new();
+        rxvpn_core::batch::check_services_batch(&dir, &nodes, &["gemini"], None, &Default::default(), |result| {
+            assert!(result.error.is_none(), "{result:?}");
+            assert_eq!(result.services.len(), 1);
+            assert_eq!(result.services[0].key, "gemini");
+            assert!(result.services[0].ok.is_none());
+            assert!(checked.insert(result.id));
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(checked, nodes.into_iter().map(|node| node.id).collect());
+        for peer in peers {
+            let hosts = tokio::time::timeout(Duration::from_secs(2), peer).await.unwrap().unwrap();
+            assert_eq!(hosts, ["accounts.google.com".into(), "gemini.google.com".into()].into_iter().collect());
+        }
+    });
+}
+
 /// «Подобрать обход»: все варианты в одном временном Xray, Xray принимает
 /// конфиг (в т.ч. с отпечатками и нарезкой у REALITY), до сервера доходят.
 #[test]

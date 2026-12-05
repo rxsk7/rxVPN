@@ -1,5 +1,5 @@
 // Интерфейс rxvpn. Вся логика — в Rust, здесь только отрисовка и вызовы команд.
-const { invoke } = window.__TAURI__.core;
+const { invoke, Channel } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
@@ -714,6 +714,7 @@ function renderDoh() {
   const d = V.doh || {};
   $("chk-doh").checked = !!V.settings.doh_sys;
   $("chk-doh").disabled = !V.is_windows;
+  $("doh-strict-hint").classList.toggle("hidden", !V.worker_elevation);
   let meta = dohName();
   if (d.running) meta = t("{label} · запросов {queries}", { label: d.label, queries: d.queries }) + (d.cached ? t(", из кэша {cached}", { cached: d.cached }) : "") + (d.failed ? t(" · сбоев {failed}", { failed: d.failed }) : "");
   else if (V.settings.doh_sys) meta = t("{n} · включится в «Без VPN»", { n: dohName() });
@@ -906,16 +907,17 @@ function group(g, servers, best) {
       fb.classList.add("on");
       fb.textContent = t("Фильтр: ") + [...(f.countries || []), ...(f.words || [])].join(" ").slice(0, 24);
     }
-    const hb = btn("HWID", sub.hwid
+    const hwidActive = !!sub.hwid && (!sub.url.toLowerCase().startsWith("http:") || sub.http_access === "allowed_with_hwid");
+    const hb = btn("HWID", hwidActive
       ? t("Сервису отправляется номер этого rxvpn (HWID). Нажми, чтобы перестать")
       : t("Сервис привязывает подписку к устройствам и просит HWID? Нажми — rxvpn будет отправлять ему случайный номер"), async () => {
-      const on = !sub.hwid;
+      const on = !hwidActive;
       if (on && !confirm(t("Отправлять сервису «{name}» номер этого rxvpn (HWID)?\n\nЭто случайный номер, придуманный для этой подписки, — не серийник компьютера. Сервис по нему считает устройства. Нужно, только если вместо серверов пришло «Включите отправку HWID».", { name: sub.name }))) return;
       hb.disabled = true;
       try { showImport(await call("set_sub_hwid", { id: sub.id, on })); await refresh(); }
       finally { hb.disabled = false; }
     }, "ghost small toggle");
-    if (sub.hwid) hb.classList.add("on");
+    if (hwidActive) hb.classList.add("on");
     btn("✎", t("Переименовать подписку"), () =>
       openFolder({ sub: sub.id, value: sub.name, title: t("Переименовать подписку"),
         hint: t("Например, как называется VPN-сервис. Сервера подписки и так лежат в ней.") }), "ghost small icon");
@@ -1454,7 +1456,109 @@ $("btn-filters").onclick = () => openFilter(null);
 
 // ---------- фильтры ----------
 let filterSub = null;
+let serviceScan = null;
+const filterServiceOptions = $("filter-service-options");
+const filterServiceStatus = $("filter-service-status");
+const filterServiceResults = $("filter-service-results");
+const serviceScanButton = $("btn-service-scan");
+const selectedServiceKeys = () => [...filterServiceOptions.querySelectorAll("input:checked")].map((x) => x.value);
+
+function syncServiceScanButton() {
+  const active = serviceScan?.active;
+  serviceScanButton.textContent = active ? t("Остановить проверку") : t("Проверить серверы");
+  serviceScanButton.disabled = active ? serviceScan.total == null || serviceScan.stopping : !selectedServiceKeys().length;
+  for (const input of filterServiceOptions.querySelectorAll("input")) input.disabled = !!active;
+}
+
+async function fillFilterServices() {
+  try {
+    const choices = await servicesInfo();
+    if (filterServiceOptions.childElementCount || !choices?.length) return;
+    for (const { key, name } of choices) {
+      const option = el("label", "check", name);
+      option.append(Object.assign(el("input"), { type: "checkbox", value: key }));
+      filterServiceOptions.append(option);
+    }
+    syncServiceScanButton();
+  } catch (e) {
+    filterServiceStatus.textContent = String(e);
+  }
+}
+
+function stopServiceScan(scan) {
+  if (!scan?.active || scan.stopping) return;
+  scan.stopping = true;
+  if (scan.total != null) invoke("stop_service_scan").catch(() => {});
+  syncServiceScanButton();
+}
+
+filterServiceOptions.onchange = syncServiceScanButton;
+serviceScanButton.onclick = async () => {
+  if (serviceScan?.active) return stopServiceScan(serviceScan);
+  const keys = selectedServiceKeys();
+  if (!keys.length) return;
+  const scan = serviceScan = { active: true, stopping: false, total: null, done: 0 };
+  filterServiceResults.replaceChildren();
+  filterServiceResults.classList.add("hidden");
+  const groups = [
+    { title: tk("Подходят по всем сервисам"), count: 0, open: true },
+    { title: tk("Нужна ручная проверка"), count: 0, open: false },
+    { title: tk("Не подходят по части сервисов"), count: 0, open: false },
+  ];
+  for (const group of groups) {
+    group.details = el("details", "hidden");
+    group.details.open = group.open;
+    group.summary = el("summary");
+    group.details.append(group.summary);
+    filterServiceResults.append(group.details);
+  }
+  const countText = () => t("Проверено {done} из {total}", { done: scan.done, total: scan.total ?? 0 });
+  filterServiceStatus.textContent = t("Запускаю проверку…");
+  syncServiceScanButton();
+  try {
+    const progress = new Channel();
+    progress.onmessage = ({ type, data }) => {
+      if (type === "started") {
+        scan.total = data;
+        if (scan.stopping) invoke("stop_service_scan").catch(() => {});
+        syncServiceScanButton();
+      } else {
+        scan.done++;
+        const group = data.services.some((x) => x.ok === false) ? groups[2]
+          : data.services.length === keys.length && data.services.every((x) => x.ok === true) ? groups[0] : groups[1];
+        const server = V.servers.find((s) => s.id === data.id);
+        if (server) {
+          group.summary.textContent = `${t(group.title)} · ${++group.count}`;
+          const row = el("button", "ghost small ss-row");
+          row.type = "button";
+          const marks = data.services.map((x) => `${x.ok === true ? "✓" : x.ok === false ? "✗" : "·"} ${x.name}`).join("  ");
+          row.append(el("span", "", server.name), el("span", "nav-meta", marks || t("Не удалось проверить")));
+          row.onclick = () => openSvc(server, data);
+          group.details.append(row);
+          group.details.classList.remove("hidden");
+          filterServiceResults.classList.remove("hidden");
+        }
+      }
+      filterServiceStatus.textContent = countText();
+    };
+    const stopped = await invoke("scan_services", { keys, subId: filterSub?.id ?? null, progress });
+    filterServiceStatus.textContent = stopped ? `${t("Проверка остановлена")} · ${countText()}`
+      : scan.total === 0 ? t("Нет видимых серверов для проверки") : countText();
+  } catch (e) {
+    filterServiceStatus.textContent = String(e);
+  } finally {
+    scan.active = false;
+    if ($("dlg-svc").open) $("btn-svc-again").disabled = false;
+    syncServiceScanButton();
+  }
+};
+
 async function openFilter(sub) {
+  if (!serviceScan?.active && filterSub?.id !== sub?.id) {
+    filterServiceResults.replaceChildren();
+    filterServiceResults.classList.add("hidden");
+    filterServiceStatus.textContent = "";
+  }
   filterSub = sub;
   $("filter-title").textContent = sub ? t("Фильтр — «{name}»", { name: sub.name }) : t("Фильтры");
   $("filter-sub").classList.toggle("hidden", !sub);
@@ -1464,6 +1568,7 @@ async function openFilter(sub) {
   $("filter-dedup").checked = !!V.list_filter?.dedup;
   $("filter-chips").replaceChildren();
   $("dlg-filter").showModal();
+  fillFilterServices();
   if (!sub) return;
   let list = [];
   try { list = await call("sub_countries", { id: sub.id }); } catch { return; }
@@ -1488,12 +1593,22 @@ async function openFilter(sub) {
   paint();
 }
 $("btn-filter-cancel").onclick = () => $("dlg-filter").close();
+$("dlg-filter").addEventListener("close", () => {
+  if (!$("dlg-filter").open) stopServiceScan(serviceScan);
+});
 $("btn-filter-reset").onclick = () => {
   $("filter-cc").value = "";
   $("filter-words").value = "";
   $("filter-dead").checked = false;
   $("filter-dedup").checked = false;
   for (const b of $("filter-chips").children) b.classList.remove("on");
+  if (!serviceScan?.active) {
+    for (const input of filterServiceOptions.querySelectorAll("input")) input.checked = false;
+    filterServiceResults.replaceChildren();
+    filterServiceResults.classList.add("hidden");
+    filterServiceStatus.textContent = "";
+    syncServiceScanButton();
+  }
 };
 $("form-filter").onsubmit = async (e) => {
   e.preventDefault();
@@ -1661,7 +1776,7 @@ function svcRow(x, id) {
   if (rule && rule.server === id && ruleServer(rule)) {
     li.append(el("span", "svc-on", t("идёт через него")));
   } else if (x.ok !== false) {
-    const b = el("button", "ghost small", t("Пускать через него"));
+    const b = el("button", "ghost small", x.key === "gemini" && x.ok == null ? t("Закрепить для проверки") : t("Пускать через него"));
     const now = rule && ruleServer(rule)?.name;
     b.title = now ? t("Сейчас {name} идёт через «{now}»", { name: x.name, now }) : t("{name} — всегда через этот сервер, остальное — как обычно", { name: x.name });
     b.onclick = async () => {
@@ -1669,7 +1784,7 @@ function svcRow(x, id) {
       try {
         V = await call("site_server_add", { key: x.key, id });
         render();
-        toast(t("{name} теперь через «{n}»", { name: x.name, n: serverName(id) }) + (V.connected && !V.settings.zapret ? "" : t(" — когда VPN включён")));
+        toast(t("{name} теперь через «{n}»", { name: x.name, n: serverName(id) }) + (V.connected && (!V.settings.zapret || V.rules_only) ? "" : t(" — когда VPN включён")));
         li.replaceWith(svcRow(x, id));
       } catch { b.disabled = false; }
     };
@@ -1699,11 +1814,17 @@ async function runSvc() {
     if (my === svcRun) $("btn-svc-again").disabled = false;
   }
 }
-function openSvc(s) {
+function openSvc(s, result) {
   svcId = s.id;
   $("svc-title").textContent = t("Сервисы через «{name}»", { name: s.name });
   $("dlg-svc").showModal();
-  runSvc();
+  if (result) {
+    $("svc-land").textContent = result.error || t("Результат проверки из фильтров");
+    $("svc-list").replaceChildren(...result.services.map((x) => svcRow(x, s.id)));
+    $("btn-svc-again").disabled = !!serviceScan?.active;
+  } else {
+    runSvc();
+  }
 }
 $("btn-svc-again").onclick = runSvc;
 $("btn-svc-close").onclick = () => $("dlg-svc").close();
@@ -2125,6 +2246,7 @@ function fillSettings() {
   form.log_level.value = s.log_level;
   form.autostart.checked = s.autostart;
   form.auto_connect.checked = s.auto_connect;
+  $("startup-service-help").classList.toggle("hidden", !V.worker_elevation);
   form.close_to_tray.checked = s.close_to_tray;
   $("admin-launch-setting").classList.toggle("hidden", V.worker_elevation);
   $("worker-service-setting").classList.toggle("hidden", !V.worker_elevation);
@@ -2209,10 +2331,12 @@ async function withBtn(id, fn) {
   b.disabled = true;
   try { await fn(); } catch {} finally { b.disabled = false; }
 }
-$("btn-backup-save").onclick = () => withBtn("btn-backup-save", async () => {
-  const path = await call("export_backup");
+async function saveBackup(portable) {
+  const path = await call("export_backup", { portable });
   if (path) toast(t("Бэкап сохранён: ") + path);
-});
+}
+$("btn-backup-save").onclick = () => withBtn("btn-backup-save", () => saveBackup(false));
+$("btn-backup-portable").onclick = () => withBtn("btn-backup-portable", () => saveBackup(true));
 $("btn-backup-load").onclick = () => withBtn("btn-backup-load", async () => {
   const r = await call("import_backup");
   if (!r) return;

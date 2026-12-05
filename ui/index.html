@@ -336,10 +336,8 @@
             <label class="check switch-row nav-switch"><input type="checkbox" id="chk-doh" /> DNS через HTTPS (DoH)</label>
             <button class="ghost nav-row" id="btn-doh"><span>Сервер DoH</span><span class="nav-meta" id="doh-meta">Cloudflare</span></button>
           </div>
-          <p class="hint">В режиме «Без VPN» Windows спрашивает адреса сайтов у rxvpn, а rxvpn — у Cloudflare, Google или
-            твоего сервера по HTTPS: провайдер не подсунет заглушку вместо сайта и не увидит, что ты открываешь по DNS.
-            На время работы rxvpn ставит в сетевые карты DNS 127.0.0.1, прежние остаются запасными; отключил или закрыл
-            rxvpn — всё как было. Нужны права администратора (как и zapret).</p>
+          <p class="hint">В режиме «Без VPN» Windows отправляет DNS-запросы через rxVPN к выбранному серверу по HTTPS. При штатном отключении rxVPN возвращает прежние настройки DNS.</p>
+          <p class="hint hidden" id="doh-strict-hint">В v2 прежние DNS на время отключены. Если сервер DoH не отвечает, сайты могут временно перестать открываться по имени.</p>
         </div>
 
         <div class="group" id="tg-field">
@@ -376,6 +374,10 @@
             <button type="button" class="primary small hidden" id="btn-wn-apply">Обновить</button>
           </div>
           <p class="hint hidden" id="wn-available"></p>
+          <h3>0.21.3</h3>
+          <button class="wn-row" data-go="servers:btn-filters"><span>0.21.3: проверка Gemini и других сервисов на нескольких серверах</span><span class="nav-meta">Сервера → Фильтры ›</span></button>
+          <button class="wn-row" data-go="more:btn-settings"><span>0.21.3: автоподключение TUN и zapret через службу при входе в Windows</span><span class="nav-meta">Ещё → Настройки ›</span></button>
+          <button class="wn-row" data-go="more:btn-settings"><span>0.21.3: зашифрованные бэкапы и подтверждение загрузки HTTP-подписок</span><span class="nav-meta">Ещё → Настройки ›</span></button>
           <h3>0.21.2</h3>
           <button class="wn-row" data-go="home"><span>0.21.2: мини-окно из трея обновляет состояние при открытии и показывает скорость целиком</span><span class="nav-meta">Трей ›</span></button>
           <button class="wn-row" data-go="servers"><span>0.21.2: проверка серверов объясняет блокировку и показывает причину неудачного замера в журнале</span><span class="nav-meta">Сервера ›</span></button>
@@ -472,6 +474,7 @@
       <h3>Запуск</h3>
       <label class="check"><input type="checkbox" name="autostart" /> Запускать вместе с Windows (в трее)</label>
       <label class="check"><input type="checkbox" name="auto_connect" /> Подключаться сразу при запуске</label>
+      <p class="hint hidden" id="startup-service-help">Для подключения после входа в Windows включи обе галочки. Для автоподключения TUN и zapret установи службу ниже.</p>
       <label class="check"><input type="checkbox" name="close_to_tray" /> Крестик сворачивает в трей, а не закрывает</label>
       <p class="hint">Выйти совсем — правой кнопкой по значку у часов → «Выход».</p>
       <div id="admin-launch-setting">
@@ -570,17 +573,17 @@
       <p class="hint">state.json (сервера, подписки) шифруется ключом твоей учётки Windows: украденный или
         случайно отправленный файл, облако, флешка, другая учётка — его не прочитают. От вируса, который уже
         работает под твоей учёткой, это не спасает. Минус: просто скопировать папку на другой комп больше
-        нельзя — переноси через «Сохранить бэкап».</p>
+        нельзя — переноси через «Экспорт JSON».</p>
 
       <h3>Бэкап и перенос</h3>
       <div class="btn-row">
         <button type="button" class="ghost small" id="btn-backup-save">Сохранить бэкап</button>
+        <button type="button" class="ghost small" id="btn-backup-portable">Экспорт JSON</button>
         <button type="button" class="ghost small" id="btn-backup-load">Восстановить</button>
         <button type="button" class="ghost small" id="btn-v2rayn">Импорт из v2rayN</button>
       </div>
-      <p class="hint">В бэкапе всё: сервера, подписки, правила, настройки — <b>и пароли от серверов</b>, никому его не
-        отправляй. Для v2rayN выбери файл <code>guiConfigs\guiNDB.db</code> в его папке: перенесу подписки и сервера,
-        добавленные вручную.</p>
+      <p class="hint">В Windows «Сохранить бэкап» шифрует файл для текущей учётки. Для переноса на другой ПК используй «Экспорт JSON». Такой файл хранит пароли и токены открытым текстом.</p>
+      <p class="hint">Для импорта из v2rayN выбери файл <code>guiConfigs\guiNDB.db</code> в его папке.</p>
 
       <h3>Ядро Xray</h3>
       <div class="core-row">
@@ -862,6 +865,16 @@
       <label class="check"><input type="checkbox" id="filter-dedup" /> Убрать дубли — один и тот же сервер из разных подписок</label>
       <p class="hint">Выбранный сервер не скрывается никогда. «Проверить все» проверяет и мёртвых — ожившие вернутся.
         Метка «мёртвый» живёт сутки; если мёртвыми оказались все (пропал интернет) — не скрывается никто.</p>
+      <section id="filter-services" class="filter-services">
+        <h3 class="sec">Сервисы</h3>
+        <div id="filter-service-options" class="grid2"></div>
+        <p class="hint">Проверяются выбранные сервисы через видимые серверы. Вход в аккаунт можно проверить в браузере.</p>
+        <div class="filter-service-actions">
+          <button type="button" class="ghost" id="btn-service-scan" disabled>Проверить серверы</button>
+          <p class="hint" id="filter-service-status" role="status"></p>
+        </div>
+        <div class="filter-service-results hidden" id="filter-service-results"></div>
+      </section>
       <div class="dlg-actions">
         <button type="button" class="ghost" id="btn-filter-reset">Сбросить</button>
         <span class="grow"></span>

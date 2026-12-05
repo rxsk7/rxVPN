@@ -5,6 +5,7 @@ use std::io::{Cursor, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use crate::store::HttpSubscriptionAccess;
 
 /// TCP-пинг: сколько мс занимает открыть соединение до host:port.
 /// Внимание: успех НЕ значит, что VPN работает — ТСПУ может пускать TCP и рвать
@@ -226,9 +227,13 @@ pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<
 
 /// Можно ли идти по перенаправлению подписки: не больше 10 шагов и,
 /// если хоть раз были на https, — дальше только https.
-pub fn redirect_verdict(previous: &[url::Url], next: &url::Url) -> Result<(), &'static str> {
+pub fn redirect_verdict(previous: &[url::Url], next: &url::Url, hwid: bool) -> Result<(), &'static str> {
     if previous.iter().any(|u| u.scheme() == "https") && next.scheme() != "https" {
         Err(trs!("подписка перенаправила с https на http — отказываюсь"))
+    } else if hwid && previous.first().is_some_and(|url| url.origin() != next.origin()) {
+        Err(trs!("подписка с HWID перенаправляет на другой сайт — номер устройства туда не отправляю"))
+    } else if next.scheme() == "http" && previous.first().is_some_and(|url| url.origin() != next.origin()) {
+        Err(trs!("подписка перенаправила на другой незашифрованный адрес"))
     } else if previous.len() >= 10 {
         Err(trs!("слишком много перенаправлений"))
     } else {
@@ -245,7 +250,7 @@ const MAX_CORE_ZIP: usize = 200 << 20;
 const CORE_FILES: &[&str] = &["xray", "xray.exe", "geoip.dat", "geosite.dat", "LICENSE", "README.md"];
 
 pub async fn fetch_subscription(url: &str, socks_port: Option<u16>) -> Result<String, String> {
-    fetch_subscription_full(url, socks_port, None).await.map(|f| f.0)
+    fetch_subscription_full(url, socks_port, None, HttpSubscriptionAccess::Blocked).await.map(|f| f.0)
 }
 
 /// Подписка + остаток трафика и срок из заголовка `subscription-userinfo`
@@ -253,18 +258,22 @@ pub async fn fetch_subscription(url: &str, socks_port: Option<u16>) -> Result<St
 ///
 /// `hwid` — номер устройства для сервисов с привязкой подписки к устройствам (Remnawave:
 /// `x-hwid`; без него такой сервис отдаёт «сервер»-записку «включите HWID» или 404).
-pub async fn fetch_subscription_full(url: &str, socks_port: Option<u16>, hwid: Option<&str>) -> Result<(String, Option<crate::store::SubUsage>), String> {
+pub async fn fetch_subscription_full(url: &str, socks_port: Option<u16>, hwid: Option<&str>, http_access: HttpSubscriptionAccess) -> Result<(String, Option<crate::store::SubUsage>), String> {
+    let url = url::Url::parse(url).map_err(|_| trs!("некорректный адрес подписки"))?;
+    let hwid = match url.scheme() {
+        "https" => hwid,
+        "http" if http_access == HttpSubscriptionAccess::AllowedWithHwid => hwid,
+        "http" if http_access == HttpSubscriptionAccess::Allowed => None,
+        "http" => return Err(trs!("HTTP-подписка приостановлена. Нажми «Обновить» у этой подписки, чтобы подтвердить загрузку.").into()),
+        _ => return Err(trs!("некорректный адрес подписки").into()),
+    };
     // Редирект с https на http не принимаем: на открытом участке подписку
     // мог бы подменить провайдер.
     // С HWID — ещё и не уходим на другой сайт: номер устройства предназначен только тому
     // сервису, чей адрес человек вставил сам (reqwest повторил бы заголовок и там).
     let pinned = hwid.is_some();
     let policy = reqwest::redirect::Policy::custom(move |a| {
-        let other_site = pinned && a.previous().first().map(|u| u.host_str()) != Some(a.url().host_str());
-        if other_site {
-            return a.error(trs!("подписка с HWID перенаправляет на другой сайт — номер устройства туда не отправляю"));
-        }
-        match redirect_verdict(a.previous(), a.url()) {
+        match redirect_verdict(a.previous(), a.url(), pinned) {
             Ok(()) => a.follow(),
             Err(e) => a.error(e),
         }
@@ -285,7 +294,10 @@ pub async fn fetch_subscription_full(url: &str, socks_port: Option<u16>, hwid: O
     if let Some(h) = hwid {
         req = req.header("x-hwid", h).header("x-device-os", "Windows").header("x-device-model", "rxvpn");
     }
-    let resp = req.send().await.map_err(|e| tr!("не скачалась: {e}"))?;
+    let resp = req.send().await.map_err(|e| {
+        let e = e.without_url();
+        tr!("не скачалась: {e}")
+    })?;
     if !resp.status().is_success() {
         return Err(tr!("сервер ответил {}", resp.status()));
     }
@@ -476,10 +488,13 @@ mod tests {
             }
         });
         let url = format!("http://127.0.0.1:{port}/s");
-        fetch_subscription_full(&url, None, None).await.unwrap();
+        let id = Some("11111111-2222-4333-8444-555555555555");
+        assert!(fetch_subscription(&url, None).await.is_err());
+        assert!(rx.try_recv().is_err(), "HTTP без согласия не отправляет запрос");
+        fetch_subscription_full(&url, None, id, HttpSubscriptionAccess::Allowed).await.unwrap();
         let plain = rx.recv().unwrap();
         assert!(!plain.contains("x-hwid") && !plain.contains("x-device"), "без галочки — ни слова об устройстве");
-        fetch_subscription_full(&url, None, Some("11111111-2222-4333-8444-555555555555")).await.unwrap();
+        fetch_subscription_full(&url, None, id, HttpSubscriptionAccess::AllowedWithHwid).await.unwrap();
         let with = rx.recv().unwrap();
         assert!(with.contains("x-hwid: 11111111-2222-4333-8444-555555555555"));
         assert!(with.contains("x-device-os: windows"));
@@ -514,8 +529,8 @@ ok");
             }
         });
         let url = format!("http://127.0.0.1:{port}/a");
-        assert!(fetch_subscription_full(&url, None, Some("id")).await.is_err(), "с HWID на другой сайт не идём");
-        assert!(fetch_subscription_full(&url, None, None).await.is_ok(), "без HWID — как раньше");
+        assert!(fetch_subscription_full(&url, None, Some("id"), HttpSubscriptionAccess::AllowedWithHwid).await.is_err(), "с HWID на другой сайт не идём");
+        assert!(fetch_subscription_full(&url, None, None, HttpSubscriptionAccess::Allowed).await.is_err(), "другой HTTP-адрес требует согласия");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -537,14 +552,17 @@ ok");
                 }
             }
         });
-        assert_eq!(fetch_subscription(&format!("http://127.0.0.1:{port}/a"), None).await.unwrap(), "ok");
-        let (_, usage) = fetch_subscription_full(&format!("http://127.0.0.1:{port}/a"), None, None).await.unwrap();
+        let (body, usage) = fetch_subscription_full(&format!("http://127.0.0.1:{port}/a"), None, None, HttpSubscriptionAccess::Allowed).await.unwrap();
+        assert_eq!(body, "ok");
         assert_eq!(usage, Some(crate::store::SubUsage { upload: 1, download: 2, total: 30, expire: 1767225600 }));
         let u = |s: &str| url::Url::parse(s).unwrap();
-        assert!(redirect_verdict(&[u("https://a.com/s")], &u("http://b.com/s")).is_err(), "https → http нельзя");
-        assert!(redirect_verdict(&[u("https://a.com/s")], &u("https://b.com/s")).is_ok());
-        assert!(redirect_verdict(&[u("http://a.com/s")], &u("http://b.com/s")).is_ok(), "http и был");
-        assert!(redirect_verdict(&vec![u("http://a.com/"); 10], &u("http://a.com/")).is_err());
+        assert!(redirect_verdict(&[u("https://a.com/s")], &u("http://b.com/s"), false).is_err());
+        assert!(redirect_verdict(&[u("https://a.com/s")], &u("https://b.com/s"), false).is_ok());
+        assert!(redirect_verdict(&[u("https://a.com/s")], &u("https://a.com:8443/s"), true).is_err());
+        assert!(redirect_verdict(&[u("https://a.com/s")], &u("https://a.com:443/b"), true).is_ok());
+        assert!(redirect_verdict(&[u("http://a.com/s")], &u("https://b.com/s"), false).is_ok());
+        assert!(redirect_verdict(&[u("http://a.com/s")], &u("http://b.com/s"), false).is_err());
+        assert!(redirect_verdict(&vec![u("http://a.com/"); 10], &u("http://a.com/"), false).is_err());
     }
 
     #[test]

@@ -13,6 +13,15 @@ use crate::xray::Settings;
 /// Особый «сервер» — режим «Авто»: самый быстрый из рабочих, с переключением.
 pub const AUTO_ID: &str = "auto";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpSubscriptionAccess {
+    #[default]
+    Blocked,
+    Allowed,
+    AllowedWithHwid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Subscription {
     pub id: String,
@@ -32,6 +41,16 @@ pub struct Subscription {
     /// компьютера. None — не отправляем (так по умолчанию).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwid: Option<String>,
+    /// Согласие на открытый HTTP для сохранённого URL. Бэкап его не переносит.
+    #[serde(default)]
+    pub http_access: HttpSubscriptionAccess,
+}
+
+impl Subscription {
+    pub fn needs_http_consent(&self) -> bool {
+        self.http_access == HttpSubscriptionAccess::Blocked
+            && url::Url::parse(&self.url).is_ok_and(|url| url.scheme() == "http")
+    }
 }
 
 /// Остаток подписки из заголовка `subscription-userinfo`. Байты; 0 — без лимита.
@@ -406,6 +425,9 @@ impl Store {
         let sub = self.subscriptions.iter_mut().find(|s| s.id == id).ok_or(trs!("Подписки уже нет"))?;
         if !on {
             sub.hwid = None;
+            if sub.http_access == HttpSubscriptionAccess::AllowedWithHwid {
+                sub.http_access = HttpSubscriptionAccess::Allowed;
+            }
         } else if sub.hwid.is_none() {
             sub.hwid = Some(crate::vps::plan::uuid_v4());
         }
@@ -432,6 +454,7 @@ impl Store {
                 usage: None,
                 filter: Default::default(),
                 hwid: None,
+                http_access: HttpSubscriptionAccess::Blocked,
             });
         }
         id

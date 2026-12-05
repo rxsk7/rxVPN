@@ -2823,6 +2823,47 @@ mod tests {
         assert_eq!(user_rules(&build_config(&node(), &only_empty)).len(), 1);
     }
 
+    #[test]
+    fn gemini_and_google_sign_in_use_the_pinned_server_in_rules_only_mode() {
+        let main = node();
+        let gemini = parse_link("trojan://q@gemini-exit.example.com:443#gemini").unwrap();
+        let sites = crate::services::service_sites("gemini").unwrap();
+        let settings = Settings {
+            site_servers: vec![SiteServer {
+                name: "Gemini".into(),
+                sites: sites.iter().map(|site| (*site).to_owned()).collect(),
+                server: gemini.id.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let nodes = [gemini];
+        let routes = site_routes(&settings, &nodes);
+        let config = build_run_config(
+            &Upstream::Single(&main),
+            &settings,
+            &RunOpts { rules_only: true, sites: &routes, ..Default::default() },
+        );
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        let domains = rules
+            .iter()
+            .filter(|rule| rule["outboundTag"] == "site-0")
+            .filter_map(|rule| rule["domain"].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        for domain in [
+            "domain:gemini.google.com",
+            "full:geminiweb-pa.clients6.google.com",
+            "full:accounts.google.com",
+            "full:www.gstatic.com",
+            "full:ssl.gstatic.com",
+        ] {
+            assert!(domains.contains(&domain), "missing pinned route for {domain}");
+        }
+        assert_eq!(rules.last().unwrap()["outboundTag"], "direct");
+    }
+
     /// Правило «ChatGPT и Claude — через VPN» берёт с собой адрес проверки Cloudflare;
     /// «напрямую» и чужие списки — нет.
     #[test]

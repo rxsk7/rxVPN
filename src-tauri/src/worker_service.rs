@@ -73,7 +73,7 @@ pub(super) fn installed() -> Result<bool, String> {
 fn image_command(exe: &Path, sid: &str) -> String {
     format!("\u{22}{}\u{22} --rxvpn-service {sid}", exe.display())
 }
-pub(super) fn start(id: &str, pid: u32, expected: &Path) -> Result<u32, String> {
+pub(super) fn start(id: &str, pid: u32, expected: &Path, allow_update: bool) -> Result<u32, String> {
     let sid = account()?;
     let h = open(&sid, SERVICE_START | SERVICE_QUERY_STATUS)?.ok_or("Service missing")?;
     use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
@@ -82,6 +82,9 @@ pub(super) fn start(id: &str, pid: u32, expected: &Path) -> Result<u32, String> 
         .and_then(|k| k.get_value("ImagePath"))
         .map_err(|e| e.to_string())?;
     if !image.eq_ignore_ascii_case(&image_command(expected, &sid)) {
+        if !allow_update {
+            return Err(rxvpn_core::trs!("Службе rxVPN нужно обновление. Открой приложение, нажми «Подключить» и подтверди запрос Windows.").into());
+        }
         elevate_setup("update")?;
     }
     let nonce = wide(id);

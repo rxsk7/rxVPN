@@ -34,6 +34,7 @@ use rxvpn_core::filter;
 use rxvpn_core::geodata::{self, ListsInfo};
 use rxvpn_core::runner::{self, XrayProcess};
 use rxvpn_core::services;
+use rxvpn_core::store::HttpSubscriptionAccess;
 use rxvpn_core::tgproxy;
 use rxvpn_core::zapret;
 use rxvpn_core::{
@@ -109,6 +110,8 @@ struct AppState {
     /// «Пауза» (pauseui.rs): VPN выключен на время, потом включится сам.
     pause: Mutex<Option<pauseui::Pause>>,
     pause_gen: AtomicU64,
+    #[cfg(all(windows, feature = "arch-v2"))]
+    startup_service_only: AtomicBool,
     store: Mutex<Store>,
     proc: Mutex<Option<VpnProcess>>,
     /// Счётчик запусков. Нужен, чтобы отличить "мы сами остановили ядро"
@@ -163,6 +166,7 @@ struct AppState {
     diag_busy: AtomicBool,
     /// Идёт проверка сервисов через сервер.
     svc_busy: AtomicBool,
+    svc_scan_stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Идёт операция со своим сервером (установка, друзья…).
     vps_busy: AtomicBool,
     /// Tor на Arti (живёт между перезапусками Xray: подключение к сети Tor — долгое).
@@ -827,7 +831,7 @@ fn spawn_app_watch(app: AppHandle) {
             if let Some(name) = started.first() {
                 if !running(&st) && !st.ztesting.load(Ordering::SeqCst) {
                     log(&app, tr!("автоподключение: запущена {name} — подключаюсь"));
-                    connect_in_background(app.clone(), true, false);
+                    connect_in_background(app.clone(), false, false);
                 }
             }
             seen = now;
@@ -1921,8 +1925,34 @@ async fn wl_check(st: State<'_, AppState>) -> Res<String> {
     Ok(c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or(t))
 }
 
+/// Нужно ли подключаться при запуске и нужен ли для этого уже установленный помощник.
+fn startup_connection(settings: &Settings, arch_v2: bool, connect_now: bool) -> Option<bool> {
+    let service_only = arch_v2 && (settings.tun || settings.zapret || settings.zapret_hybrid);
+    (settings.auto_connect || (connect_now && !service_only)).then_some(service_only)
+}
+
+#[cfg(test)]
+#[test]
+fn startup_respects_auto_connect_for_all_modes() {
+    for (tun, zapret, zapret_hybrid) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let mut settings = Settings { tun, zapret, zapret_hybrid, ..Default::default() };
+        let needs_service = tun || zapret || zapret_hybrid;
+        assert_eq!(startup_connection(&settings, true, false), None);
+        assert_eq!(startup_connection(&settings, true, true), (!needs_service).then_some(false));
+        settings.auto_connect = true;
+        assert_eq!(startup_connection(&settings, true, false), Some(needs_service));
+        assert_eq!(startup_connection(&settings, false, false), Some(false));
+    }
+}
+
 /// Подключение «в фоне» (трей, автозапуск): ошибки — уведомлением, NEED_ADMIN — диалогом.
-fn connect_in_background(app: AppHandle, allow_tun: bool, from_autostart: bool) {
+fn connect_in_background(app: AppHandle, from_autostart: bool, startup_service_only: bool) {
     std::thread::spawn(move || {
         let st = app.state::<AppState>();
         reset_auto(st.inner());
@@ -1931,7 +1961,21 @@ fn connect_in_background(app: AppHandle, allow_tun: bool, from_autostart: bool) 
             .and_then(|w| w.is_visible().ok())
             .is_none_or(|v| !v);
         let zapret_mode = st.store.lock().unwrap().settings.zapret;
-        match connect_any_blocking(&app, allow_tun) {
+        let result = (|| {
+            #[cfg(all(windows, feature = "arch-v2"))]
+            let _startup = if startup_service_only {
+                st.startup_service_only.store(true, Ordering::SeqCst);
+                let guard = Busy(&st.startup_service_only);
+                // Гибрид при обычном подключении может продолжить работу после ошибки zapret.
+                // При автоподключении сначала проверяем службу для всего выбранного режима.
+                zapret_worker_client(&st)?;
+                Some(guard)
+            } else {
+                None
+            };
+            connect_any_blocking(&app, true)
+        })();
+        match result {
             Ok(()) => {
                 if hidden {
                     let what = if let Some(n) = zapret_running_name(st.inner()) {
@@ -1940,6 +1984,13 @@ fn connect_in_background(app: AppHandle, allow_tun: bool, from_autostart: bool) 
                         st.run.lock().unwrap().as_ref().map(|r| r.nodes[0].2.clone()).unwrap_or_default()
                     };
                     notify(&app, trs!("rxvpn подключён"), what);
+                }
+            }
+            Err(e) if startup_service_only => {
+                log(&app, tr!("автоподключение не удалось: {e}"));
+                notify(&app, trs!("rxvpn не подключился"), &e);
+                if !hidden {
+                    let _ = app.emit("error-toast", e);
                 }
             }
             Err(e) if e == NEED_ADMIN && from_autostart && zapret_mode => {
@@ -2013,7 +2064,7 @@ fn zapret_worker_client(st: &AppState) -> Res<zapret_worker::Client> {
     if let Some(client) = slot.as_ref().filter(|client| zapret_worker::ready(client)) {
         return Ok(client.clone());
     }
-    let client = zapret_worker::connect()?;
+    let client = zapret_worker::connect(st.startup_service_only.load(Ordering::SeqCst))?;
     *slot = Some(client.clone());
     Ok(client)
 }
@@ -3657,7 +3708,7 @@ fn on_tray_menu(app: &AppHandle, id: &str) {
                 log(app, trs!("отключено (из трея)"));
                 changed(app);
             } else {
-                connect_in_background(app.clone(), true, false);
+                connect_in_background(app.clone(), false, false);
             }
         }
         "show" => show_main(app),
@@ -3974,18 +4025,61 @@ fn merge(into: &mut ImportResult, r: ImportResult) {
     into.errors.extend(r.errors);
 }
 
+async fn confirm_http_subscription(url: &str, hwid: bool) -> Res<bool> {
+    let url = reqwest::Url::parse(url).map_err(|_| trs!("некорректный адрес подписки"))?;
+    let origin = url.origin().ascii_serialization();
+    let (title, question) = if hwid {
+        (
+            trs!("Отправлять HWID по HTTP?"),
+            tr!("Адрес {origin} использует HTTP. Номер устройства (HWID) будет передаваться без шифрования. Разрешить отправку для этой подписки?"),
+        )
+    } else {
+        (
+            trs!("Разрешить HTTP-подписку?"),
+            tr!("Адрес {origin} использует HTTP. Ссылку с токеном можно прочитать, а список серверов — подменить. Разрешить загрузку и последующие обновления этой подписки? Если панель поддерживает HTTPS, используй ссылку HTTPS."),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || winsys::confirm_box(title, &question))
+        .await.map_err(|e| e.to_string())
+}
+
+/// Согласие запрашивается только при действии с конкретной подпиской.
+async fn allow_existing_http_subscription(st: &AppState, id: &str) -> Res<bool> {
+    let url = {
+        let s = st.store.lock().unwrap();
+        let sub = s.subscriptions.iter().find(|sub| sub.id == id).ok_or(trs!("Подписки уже нет"))?;
+        if !sub.needs_http_consent() {
+            return Ok(true);
+        }
+        sub.url.clone()
+    };
+    if !confirm_http_subscription(&url, false).await? {
+        return Ok(false);
+    }
+    {
+        let mut s = st.store.lock().unwrap();
+        let sub = s.subscriptions.iter_mut().find(|sub| sub.id == id && sub.url == url).ok_or(trs!("Подписки уже нет"))?;
+        if sub.http_access == HttpSubscriptionAccess::Blocked {
+            sub.http_access = HttpSubscriptionAccess::Allowed;
+        }
+    }
+    persist(st);
+    Ok(true)
+}
+
 async fn refresh_sub(app: &AppHandle, st: &AppState, sub_id: &str) -> ImportResult {
-    let (url, name, socks, hwid) = {
+    let (url, name, hwid, http_access) = {
         let s = st.store.lock().unwrap();
         let Some(sub) = s.subscriptions.iter().find(|x| x.id == sub_id) else {
             return ImportResult::default();
         };
-        (sub.url.clone(), sub.name.clone(), s.settings.socks_port, sub.hwid.clone())
+        (sub.url.clone(), sub.name.clone(), sub.hwid.clone(), sub.http_access)
     };
     // Если VPN уже работает — качаем подписку через него.
-    let _ = socks;
     let via = probe_proxy(st);
-    match net::fetch_subscription_full(&url, via, hwid.as_deref()).await {
+    let hwid_sent = hwid.is_some() && (http_access == HttpSubscriptionAccess::AllowedWithHwid
+        || reqwest::Url::parse(&url).is_ok_and(|url| url.scheme() == "https"));
+    match net::fetch_subscription_full(&url, via, hwid.as_deref(), http_access).await {
         Ok((body, usage)) => {
             // Панель перестала присылать остаток — убираем старый, иначе
             // «подписка закончилась» висело бы и после продления.
@@ -4000,7 +4094,7 @@ async fn refresh_sub(app: &AppHandle, st: &AppState, sub_id: &str) -> ImportResu
             persist(st);
             // Сервис с привязкой к устройствам вместо серверов прислал «сервер»-записку
             // «включите отправку HWID» — говорим человеку, где это включается.
-            let wants_hwid = hwid.is_none()
+            let wants_hwid = !hwid_sent
                 && st.store.lock().unwrap().servers.iter().any(|n| n.sub_id.as_deref() == Some(sub_id) && n.name.to_lowercase().contains("hwid"));
             if wants_hwid {
                 r.errors.push(tr!("подписка «{name}»: сервис просит номер устройства (HWID) и без него серверы не отдаёт. Включается кнопкой «HWID» у подписки"));
@@ -4043,11 +4137,23 @@ async fn import_text(app: AppHandle, st: State<'_, AppState>, text: String) -> R
         persist(&st);
     }
     for url in sub_urls {
-        if url.starts_with("http://") {
-            // Без шифрования провайдер может подменить список серверов.
-            total.errors.push(trs!("⚠ подписка по http:// — её может подменить провайдер; если панель умеет https, лучше https").into());
+        let http = url.starts_with("http://");
+        let approved = http && st.store.lock().unwrap().subscriptions.iter()
+            .any(|sub| sub.url == url && sub.http_access != HttpSubscriptionAccess::Blocked);
+        if http && !approved && !confirm_http_subscription(&url, false).await? {
+            total.errors.push(trs!("Загрузка HTTP-подписки отменена.").into());
+            continue;
         }
-        let id = st.store.lock().unwrap().add_subscription("", &url);
+        let id = {
+            let mut s = st.store.lock().unwrap();
+            let id = s.add_subscription("", &url);
+            if let Some(sub) = s.subscriptions.iter_mut().find(|sub| {
+                http && sub.id == id && sub.url == url && sub.http_access == HttpSubscriptionAccess::Blocked
+            }) {
+                sub.http_access = HttpSubscriptionAccess::Allowed;
+            }
+            id
+        };
         persist(&st);
         let r = refresh_sub(&app, &st, &id).await;
         merge(&mut total, r);
@@ -4058,7 +4164,30 @@ async fn import_text(app: AppHandle, st: State<'_, AppState>, text: String) -> R
 /// Отправлять ли сервису номер устройства (HWID) при загрузке подписки; сразу обновляет её.
 #[tauri::command]
 async fn set_sub_hwid(app: AppHandle, st: State<'_, AppState>, id: String, on: bool) -> Res<ImportResult> {
-    st.store.lock().unwrap().set_sub_hwid(&id, on)?;
+    let http_url = if on {
+        let s = st.store.lock().unwrap();
+        let sub = s.subscriptions.iter().find(|sub| sub.id == id).ok_or(trs!("Подписки уже нет"))?;
+        (sub.http_access != HttpSubscriptionAccess::AllowedWithHwid
+            && reqwest::Url::parse(&sub.url).is_ok_and(|url| url.scheme() == "http")).then(|| sub.url.clone())
+    } else {
+        None
+    };
+    if let Some(url) = http_url.as_deref() {
+        if !allow_existing_http_subscription(&st, &id).await? || !confirm_http_subscription(url, true).await? {
+            return Ok(ImportResult { errors: vec![trs!("Отправка HWID по HTTP не разрешена.").into()], ..Default::default() });
+        }
+    }
+    {
+        let mut s = st.store.lock().unwrap();
+        if let Some(url) = http_url {
+            let sub = s.subscriptions.iter_mut().find(|sub| sub.id == id && sub.url == url).ok_or(trs!("Подписки уже нет"))?;
+            if sub.http_access == HttpSubscriptionAccess::Blocked {
+                return Err(trs!("HTTP-подписка приостановлена. Нажми «Обновить» у этой подписки, чтобы подтвердить загрузку.").into());
+            }
+            sub.http_access = HttpSubscriptionAccess::AllowedWithHwid;
+        }
+        s.set_sub_hwid(&id, on)?;
+    }
     persist(&st);
     log(&app, if on { trs!("подписка: отправка HWID включена") } else { trs!("подписка: отправка HWID выключена") });
     Ok(refresh_sub(&app, &st, &id).await)
@@ -4112,6 +4241,9 @@ fn sub_countries(st: State<'_, AppState>, id: String) -> Vec<(String, usize)> {
 
 #[tauri::command]
 async fn update_subscription(app: AppHandle, st: State<'_, AppState>, id: String) -> Res<ImportResult> {
+    if !allow_existing_http_subscription(&st, &id).await? {
+        return Ok(ImportResult { errors: vec![trs!("Загрузка HTTP-подписки отменена.").into()], ..Default::default() });
+    }
     Ok(refresh_sub(&app, &st, &id).await)
 }
 
@@ -4267,6 +4399,69 @@ async fn check_services(app: AppHandle, st: State<'_, AppState>, id: String) -> 
         }
     }
     r
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum ServiceScanEvent {
+    Started(usize),
+    Result(batch::ServiceScanResult),
+}
+
+#[tauri::command]
+async fn scan_services(
+    st: State<'_, AppState>,
+    keys: Vec<String>,
+    sub_id: Option<String>,
+    progress: tauri::ipc::Channel<ServiceScanEvent>,
+) -> Res<bool> {
+    let keys: Vec<_> = services::SERVICES.iter().map(|x| x.0).filter(|key| keys.iter().any(|k| k == key)).collect();
+    if keys.is_empty() {
+        return Err(trs!("Выбери хотя бы один сервис").into());
+    }
+    let generation = probe_bind(&st)?;
+    if !runner::xray_path(&st.paths.core).exists() {
+        return Err(trs!("Ядро Xray не скачано").into());
+    }
+    if st.svc_busy.swap(true, Ordering::SeqCst) {
+        return Err(trs!("Проверка уже идёт").into());
+    }
+    let _busy = Busy(&st.svc_busy);
+    let nodes: Vec<_> = visible_servers(&st).into_iter()
+        .filter(|node| sub_id.as_deref().is_none_or(|id| node.sub_id.as_deref() == Some(id)))
+        .collect();
+    let (mask, tweaks) = {
+        let s = st.store.lock().unwrap();
+        (rxvpn_core::xray::finalmask(&s.settings), s.settings.node_tweaks.clone())
+    };
+    let (stop, mut cancelled) = tokio::sync::oneshot::channel();
+    *st.svc_scan_stop.lock().unwrap() = Some(stop);
+    let result = async {
+        progress.send(ServiceScanEvent::Started(nodes.len())).map_err(|e| e.to_string())?;
+        let scan = batch::check_services_batch(&st.paths.core, &nodes, &keys, mask.as_ref(), &tweaks, |r| {
+            verify_probe_run(&st, generation)?;
+            progress.send(ServiceScanEvent::Result(r)).map_err(|e| e.to_string())
+        });
+        tokio::pin!(scan);
+        let mut network_check = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => break Ok(true),
+                _ = network_check.tick() => verify_probe_run(&st, generation)?,
+                result = &mut scan => break result.map(|()| false),
+            }
+        }
+    }.await;
+    st.svc_scan_stop.lock().unwrap().take();
+    result
+}
+
+#[tauri::command]
+fn stop_service_scan(st: State<'_, AppState>) {
+    if let Some(stop) = st.svc_scan_stop.lock().unwrap().take() {
+        let _ = stop.send(());
+    }
 }
 
 #[derive(Serialize)]
@@ -4874,14 +5069,29 @@ async fn pick_file(app: &AppHandle, title: &'static str, filter: (&'static str, 
 }
 
 #[tauri::command]
-async fn export_backup(app: AppHandle, st: State<'_, AppState>) -> Res<Option<String>> {
+async fn export_backup(app: AppHandle, st: State<'_, AppState>, portable: Option<bool>) -> Res<Option<String>> {
     let now = now_unix();
-    let name = format!("rxvpn-backup-{}.json", rxvpn_core::backup::date(now));
-    let Some(path) = pick_file(&app, trs!("Сохранить бэкап rxvpn"), (trs!("Бэкап rxvpn"), &["json"]), Some(name)).await? else {
+    let portable = portable.unwrap_or(false) || !cfg!(windows);
+    if portable && cfg!(windows) {
+        let confirmed = tauri::async_runtime::spawn_blocking(|| winsys::confirm_box(
+            trs!("Экспортировать открытый JSON?"),
+            trs!("Файл будет содержать пароли и ссылки с токенами без шифрования. Любой, кто получит файл, сможет их прочитать. Продолжить?"),
+        )).await.map_err(|e| e.to_string())?;
+        if !confirmed {
+            return Ok(None);
+        }
+    }
+    let (ext, extensions) = if portable { ("json", &["json"]) } else { ("rxvpn", &["rxvpn"]) };
+    let name = format!("rxvpn-backup-{}.{ext}", rxvpn_core::backup::date(now));
+    let Some(path) = pick_file(&app, trs!("Сохранить бэкап rxvpn"), (trs!("Бэкап rxvpn"), extensions), Some(name)).await? else {
         return Ok(None);
     };
     let text = rxvpn_core::backup::export(&st.store.lock().unwrap(), env!("CARGO_PKG_VERSION"), now);
-    std::fs::write(&path, text).map_err(|e| tr!("не записался файл: {e}"))?;
+    if text.len() as u64 > rxvpn_core::backup::MAX_BYTES {
+        return Err(trs!("Файл слишком большой для бэкапа rxvpn").into());
+    }
+    let data = if portable { text.into_bytes() } else { rxvpn_core::store::seal(text.as_bytes())? };
+    std::fs::write(&path, data).map_err(|e| tr!("не записался файл: {e}"))?;
     log(&app, tr!("бэкап сохранён: {}", path.display()));
     Ok(Some(path.display().to_string()))
 }
@@ -4895,11 +5105,12 @@ struct RestoreResult {
 #[tauri::command]
 async fn import_backup(app: AppHandle, st: State<'_, AppState>) -> Res<Option<RestoreResult>> {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-    let Some(path) = pick_file(&app, trs!("Восстановить из бэкапа rxvpn"), (trs!("Бэкап rxvpn"), &["json"]), None).await? else {
+    let Some(path) = pick_file(&app, trs!("Восстановить из бэкапа rxvpn"), (trs!("Бэкап rxvpn"), &["rxvpn", "json"]), None).await? else {
         return Ok(None);
     };
     let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-    if len > rxvpn_core::backup::MAX_BYTES {
+    // DPAPI-копия содержит base64, поэтому на диске она больше исходного JSON.
+    if len > 2 * rxvpn_core::backup::MAX_BYTES {
         return Err(trs!("Файл слишком большой для бэкапа rxvpn").into());
     }
     let raw = std::fs::read(&path).map_err(|e| tr!("не прочитать файл: {e}"))?;
@@ -5617,7 +5828,7 @@ fn spawn_sub_updater(app: AppHandle) {
                 } else {
                     s.subscriptions
                         .iter()
-                        .filter(|x| x.updated_at.is_none_or(|t| now() - t >= hours * 3600))
+                        .filter(|x| !x.needs_http_consent() && x.updated_at.is_none_or(|t| now() - t >= hours * 3600))
                         .map(|x| x.id.clone())
                         .collect()
                 }
@@ -5979,11 +6190,14 @@ pub fn run() {
         zgen: AtomicU64::new(0),
         pause: Mutex::new(None),
         pause_gen: AtomicU64::new(0),
+        #[cfg(all(windows, feature = "arch-v2"))]
+        startup_service_only: AtomicBool::new(false),
         hybrid: Mutex::new(None),
         tg: tokio::sync::Mutex::new(None),
         tg_info: Mutex::new(None),
         diag_busy: AtomicBool::new(false),
         svc_busy: AtomicBool::new(false),
+        svc_scan_stop: Mutex::new(None),
         vps_busy: AtomicBool::new(false),
         tor: Mutex::new(None),
         wl_prev: Mutex::new(None),
@@ -6041,10 +6255,10 @@ pub fn run() {
             if ARCH_V2 {
                 cfg.title = trs!("rxvpn архитектура v2").to_string();
             }
-            let (portable, protected, data, autostart, as_admin, auto_connect) = {
+            let (portable, protected, data, autostart, as_admin) = {
                 let st = app.state::<AppState>();
                 let s = st.store.lock().unwrap();
-                (st.paths.portable, st.paths.protected, st.paths.data.clone(), s.settings.autostart, s.settings.run_as_admin, s.settings.auto_connect)
+                (st.paths.portable, st.paths.protected, st.paths.data.clone(), s.settings.autostart, s.settings.run_as_admin)
             };
             let mut diagnostics = webviewdiag::Startup::new(app.handle(), portable, protected);
             let admin_copy = protected && winsys::is_admin();
@@ -6159,13 +6373,13 @@ pub fn run() {
                      Перезапусти rxvpn от администратора (Ещё → Настройки → «Сохранить»): автозапуск станет задачей планировщика, без окна UAC при входе"));
             }
             kill_adopt(app.handle());
-            let architecture_requires_consent = ARCH_V2 && {
+            let startup = {
                 let s = app.state::<AppState>();
-                let settings = &s.store.lock().unwrap().settings;
-                settings.zapret || settings.zapret_hybrid || settings.tun
+                let store = s.store.lock().unwrap();
+                startup_connection(&store.settings, ARCH_V2, connect_now)
             };
-            if (connect_now || auto_connect) && !webview_recovery && !architecture_requires_consent {
-                connect_in_background(app.handle().clone(), true, from_autostart);
+            if let Some(service_only) = startup.filter(|_| !webview_recovery) {
+                connect_in_background(app.handle().clone(), from_autostart, service_only);
             }
             spawn_sub_updater(app.handle().clone());
             updui::spawn_daily(app.handle().clone());
@@ -6263,6 +6477,8 @@ pub fn run() {
             diagnose,
             diag_apply,
             check_services,
+            scan_services,
+            stop_service_scan,
             pick_tweak,
             net_now,
             phone_routing,
