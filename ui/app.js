@@ -257,6 +257,7 @@ function render() {
   setMeta("rules-count", rulesOn ? t("{rulesOn} активн.", { rulesOn }) : t("нет"), rulesOn);
   setMeta("net-meta", V.settings.net_profiles ? t("включено · своих сетей: {n}", { n: (V.settings.trusted_nets || []).length }) : t("выключено"), V.settings.net_profiles);
   const ss = V.settings.site_servers || [];
+  dashboardRender(ss);
   const ssClosed = ss.filter((r) => !ruleServer(r) && !ruleBackup(r)).length;
   setMeta("sitesrv-count", !ss.length ? t("не заданы") : ssClosed ? t("закрыто: {ssClosed} — нет сервера", { ssClosed })
     : ss.length <= 3 ? ss.map((r) => r.name || t("без названия")).join(", ")
@@ -313,8 +314,9 @@ let connectStage = "";
 let connectError = "";
 let gifShown = false;
 let connecting = false; // нажали «Подключить» и ждём ответа (busy бывает и при отключении)
+document.addEventListener("visibilitychange",renderAvalanche);
 function renderAvalanche() {
-  const want = busy && connecting && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const want = !document.hidden && busy && connecting && !matchMedia("(prefers-reduced-motion: reduce)").matches;
   $("btn-connect").classList.toggle("connecting", want);
   if (want === gifShown) return;
   gifShown = want;
@@ -883,6 +885,7 @@ function group(g, servers, best) {
   const shut = collapsed.has(g.key);
   const box = el("div", "group" + (shut ? " shut" : ""));
   const h = el("div", "group-head");
+  if (!sub) h.dataset.folder=g.folder||"";
   h.tabIndex = 0;
   h.setAttribute("role", "button");
   h.setAttribute("aria-expanded", String(!shut));
@@ -968,12 +971,15 @@ function group(g, servers, best) {
       const fn = b.onclick;
       b.onclick = (e) => { e.stopPropagation(); fn(e); };
     }
-    h.append(qr, up, del);
+    const history=el("button","ghost small","↺");
+    history.title=t("История подписки");
+    history.onclick=()=>subHistory(sub);
+    h.append(history,qr, up, del);
   }
   box.append(h);
   if (shut) return box;
   const list = sortMode ? [...servers].sort((a, b) => sortKey(a.id) - sortKey(b.id)) : servers;
-  for (const s of list) box.append(row(s, best));
+  for (const s of [...list].sort((a,b)=>favorite(b)-favorite(a))) box.append(row(s, best));
   return box;
 }
 
@@ -1063,6 +1069,7 @@ function row(s, best) {
     e.stopPropagation();
     const warp = isWarp(s.id);
     const items = [
+      [t("История качества"), "24h / 7d", () => quality(s)],
       [t("Подобрать обход"), t("не подключается"), () => openTweak(s)],
       !warp && [t("WARP поверх"), t("выход через Cloudflare"), () => openWarp(s)],
       "-",
@@ -1076,6 +1083,7 @@ function row(s, best) {
     ].filter(Boolean);
     openMenu(bMore, items);
   };
+  serverButtons(s,acts);
   acts.append(bSvc, bMore);
   r.append(acts);
 
@@ -1806,7 +1814,7 @@ function clearPick() {
 pickOptions.onchange = clearPick;
 pickResults.onchange = syncPick;
 $("btn-pick").onclick = $("ht-pick").onclick = async () => {
-  if (serviceScan?.active || pickScan?.active) return toast(t("Проверка уже идёт"), true);
+  if (checkingServices || serviceScan?.active || pickScan?.active) return toast(t("Проверка уже идёт"), true);
   clearPick();
   pickDialog.showModal();
   try {
@@ -2210,6 +2218,7 @@ $("form-wl").onsubmit = async (e) => {
 let ssEdit = null, svcInfo = null;
 /** Язык окна сменился (переключатель или Windows): сбросить то, что строится один раз. */
 function langChanged() {
+  periodicLabel.lastChild.textContent=t("Каждые 30 минут проверять настроенные сервисы через видимые серверы при открытом окне. Расходует трафик.");
   svcInfo = null; // названия сервисов приходят из Rust уже переведёнными
   const pre = $("ss-preset");
   while (pre.options.length > 1) pre.lastElementChild.remove();
@@ -3436,4 +3445,274 @@ $("btn-at-close").onclick = () => $("dlg-apps-traffic").close();
 $("dlg-apps-traffic").addEventListener("close", () => {
   clearInterval(atTimer); atTimer = null;
   invoke("app_traffic_stop").catch(() => {});
+});
+
+function design(name) {
+  document.documentElement.dataset.theme = name;
+  $("appearance").lastElementChild.textContent = name[0].toUpperCase()+name.slice(1);
+  document.documentElement.classList.toggle("compact", name !== "aurora" && load("compact")==="yes");
+}
+design(load("design") || "alpine");
+function dashPanel(title) {
+  const d=el("dialog","dash"), close=el("button","dismiss","×");
+  d.setAttribute("aria-label",title);
+  close.setAttribute("aria-label",t("Закрыть"));
+  close.onclick=()=>d.close();
+  d.append(close,el("h2","",title));
+  document.body.append(d);
+  d.onclose=()=>d.remove();
+  d.showModal();
+  return d;
+}
+function dashAction(d,label,fn,root=d) {
+  const b=el("button","",label);
+  b.onclick=()=>{d.close();fn();};
+  root.append(b);
+  return b;
+}
+$("appearance").onclick=()=>{
+  const d=dashPanel(t("Оформление"));
+  for (const [k,v] of Object.entries({alpine:"Alpine",aurora:"Aurora",obsidian:"Obsidian",light:t("Светлая"),amoled:"AMOLED"}))
+    dashAction(d,(document.documentElement.dataset.theme===k?"✓  ":"")+v,()=>{store("design",k);design(k);});
+  dashAction(d,(load("compact")==="yes"?"✓  ":"")+t("Только значки в боковом меню"),()=>{
+    store("compact",load("compact")==="yes"?"no":"yes");
+    design(document.documentElement.dataset.theme);
+  });
+};
+function favorite(s) {
+  return V.favorites?.some(([id,sub])=>id===s.id && sub===(s.sub_id||"")) || false;
+}
+function serverButtons(s,acts) {
+  if (!s.sub_id && !isWarp(s.id)) {
+    const grip=el("button","more grip","⠿");
+    grip.title=t("Перетащи на название папки");
+    grip.onclick=e=>{e.stopPropagation();openFolder({ids:[s.id],value:s.group||"",title:t("В папку…"),hint:grip.title});};
+    grip.onpointerdown=e=>{
+      if(e.button)return;
+      grip.setPointerCapture(e.pointerId);
+      const target=e=>document.elementFromPoint(e.clientX,e.clientY)?.closest("[data-folder]");
+      let last;
+      grip.onpointermove=e=>{last?.classList.remove("drop");last=target(e);last?.classList.add("drop");};
+      grip.onlostpointercapture=()=>{last?.classList.remove("drop");grip.onpointermove=null;};
+      grip.onpointerup=async e=>{
+        const h=target(e);
+        if(h&&!busy){V=await call("set_server_group",{ids:[s.id],group:h.dataset.folder});render();}
+      };
+    };
+    acts.append(grip);
+  }
+  const b=el("button","more star",favorite(s)?"★":"☆");
+  b.title=t("Избранное");
+  b.setAttribute("aria-pressed",String(favorite(s)));
+  b.onclick=async e=>{
+    e.stopPropagation();
+    if(!busy){V=await call("toggle_favorite",{id:s.id,sub:s.sub_id||""});render();}
+  };
+  acts.append(b);
+}
+async function quality(s) {
+  const buckets=await call("quality_history",{id:s.id});
+  const d=dashPanel(s.name);
+  for(const [hours,label] of [[24,t("24 часа")],[168,t("7 дней")]]){
+    const sample=buckets.filter(b=>b.h>Math.floor(Date.now()/3600000)-hours);
+    const sum=k=>sample.reduce((n,b)=>n+(b[k]||0),0);
+    const ok=sum("ok"), count=ok+sum("fail");
+    d.append(el("strong","",label));
+    if(!count){d.append(el("p","",t("Пока нет проверок")));continue;}
+    const meter=el("meter");
+    meter.value=ok/count;
+    d.append(meter,el("p","",`${ok}/${count} · ${Math.round(meter.value*100)}%`+
+      (ok?` · ${Math.round(sum("ms")/ok)} ms`:"")+(sum("sn")?` · ${(sum("sp")/sum("sn")/10).toFixed(1)} Mbps`:"")));
+  }
+}
+function subHistory(sub) {
+  const d=dashPanel(t("История подписки"));
+  const changes=V.sub_changes?.[sub.id]||[];
+  if(!changes.length)d.append(el("p","",t("Изменений пока нет")));
+  for(const x of changes)d.append(el("p","",`${new Date(x.at*1000).toLocaleString()}  ·  +${x.added}  −${x.removed}  ·  Σ ${x.total}`));
+  if(V.undo_sub===sub.id)dashAction(d,t("Вернуть предыдущий список"),()=>{
+    const prompt=dashPanel(t("Восстановить серверы этой подписки?"));
+    dashAction(prompt,t("Восстановить"),async()=>{V=await call("undo_subscription",{id:sub.id});render();});
+  });
+}
+function routeLookup(){
+  const d=dashPanel(t("Маршрут сайта")),input=el("input"),out=el("div");
+  input.placeholder="example.org";
+  d.append(input,out,el("p","",t("Локальная сверка доменов. IP, списки, регулярные выражения и условия приложений могут изменить маршрут.")));
+  input.focus();
+  input.oninput=()=>{
+    out.replaceChildren();
+    let host;
+    try{host=new URL("https://"+input.value.trim().replace(/^https?:\/\//i,"")).hostname.toLowerCase().replace(/\.$/,"");}catch{return;}
+    const matches=sites=>sites?.some(raw=>{
+      const v=raw.trim().toLowerCase(), full=v.startsWith("full:");
+      if(v.startsWith("keyword:"))return v.length>8&&host.includes(v.slice(8));
+      if(/^(geosite|geoip|ext|regexp):/.test(v))return false;
+      try{
+        const domain=new URL("https://"+v.replace(/^(domain:|full:|https?:\/\/)/,"").replace(/^\*\./,"")).hostname.replace(/\.$/,"");
+        return host===domain || (!full&&host.endsWith("."+domain));
+      }catch{return false;}
+    });
+    const s=V.settings;
+    const add=v=>out.append(el("p","",v));
+    add(host+" · "+$("seg-route-home").querySelector(".active")?.textContent);
+    for(const r of s.rules)if(r.enabled&&matches(r.sites))add((r.name||t("Правило"))+" → "+r.action);
+    for(const r of s.site_servers)if(matches(r.sites))add(r.name+" → "+(ruleServer(r)?.name||ruleBackup(r)?.name||t("сервер удалён")));
+    if(matches(s.proxy))add("→ VPN");
+    if(matches(s.direct))add("→ "+t("Напрямую"));
+    if(out.childElementCount===1)add(t("Явных доменных правил не найдено"));
+  };
+}
+function profileData(s) {
+  return {tun:!!s.tun,zapret:!!s.zapret,route:s.route,auto_priority:s.auto_priority||"auto"};
+}
+function profiles(key){
+  if(!V||busy||document.querySelector("dialog[open]"))return;
+  const presets={
+    work:[t("Работа"),false,"bypassru","auto"],
+    games:[t("Игры"),true,"bypassru","latency"],
+    video:[t("Видео"),false,"global","speed"],
+    global:[t("Весь интернет"),true,"global","auto"]
+  };
+  if(!key){
+    const d=dashPanel(t("Профили"));
+    for(const [id,[name,tun,route,priority]] of Object.entries(presets)){
+      const mode=$( "seg-mode").querySelector(`[data-mode=${tun?"tun":"proxy"}]`).textContent;
+      const path=$("seg-route-home").querySelector(`[data-route=${route}]`).textContent;
+      dashAction(d,[name,mode,path,priority==="latency"?t("Пинг"):priority==="speed"?t("Скорость"):""].filter(Boolean).join(" · "),()=>profiles(id));
+    }
+    dashAction(d,t("Свой профиль"),()=>profiles("custom"));
+    dashAction(d,t("Запомнить текущий режим и маршрут"),()=>{store("custom",JSON.stringify(profileData(V.settings)));toast(t("Сохранено"));});
+    return;
+  }
+  const before=profileData(V.settings);
+  let next;
+  if(key==="custom"){
+    try{next=profileData(JSON.parse(load("custom")));}catch{return toast(t("Сначала сохрани свой профиль"),true);}
+  }else if(Object.hasOwn(presets,key)){
+    const [,tun,route,auto_priority]=presets[key];
+    next={tun,route,auto_priority,zapret:false};
+  }else return;
+  previewProfile(before,next);
+}
+async function previewProfile(before,next){
+  if(JSON.stringify(profileData(next))===JSON.stringify(before))return toast(t("Профиль уже активен"));
+  const d=dashPanel(t("Проверка профиля"));
+  const status=el("p","",t("Применяю настройки…"));
+  d.replaceChildren(status);
+  d.oncancel=e=>e.preventDefault();
+  let timer;
+  adminKind=next.tun?"tun":"zapret";
+  setBusy(true);
+  try{
+    V=await call("save_settings",{settings:{...V.settings,...next}});
+  }catch{
+    d.close();
+    try { await refresh(); } finally { await rollback(); }
+    return;
+  }
+  finally{setBusy(false);}
+  const end=Date.now()+20000;
+  const tick=()=>{
+    const n=Math.ceil((end-Date.now())/1000);
+    status.textContent=t("Оставить профиль? Автовозврат через {n} с, пока клиент запущен.",{n});
+    if(n<=0)rollback();
+  };
+  async function rollback(){
+    clearInterval(timer);
+    d.replaceChildren(el("p","",t("Возвращаю настройки…")));
+    setBusy(true);
+    try{
+      const latest=await invoke("get_view");
+      if(JSON.stringify(profileData(latest.settings))===JSON.stringify(profileData(next)))
+        V=await call("save_settings",{settings:{...latest.settings,...before}});
+      else V=latest;
+    }catch{toast(t("Проверь настройки. Не удалось вернуть профиль."),true);await refresh();}
+    finally{setBusy(false);d.close();}
+  }
+  timer=setInterval(tick,250);
+  dashAction(d,t("Оставить"),()=>clearInterval(timer));
+  const undo=el("button","",t("Вернуть сейчас"));
+  undo.onclick=rollback;
+  d.append(undo);
+  tick();
+}
+$("profiles").onclick=()=>profiles();
+listen("profile-select",e=>profiles(e.payload));
+function dashboardRender(ss) {
+  $("connect-caption").textContent=busy?t("Подождите…"):$("btn-connect").getAttribute("aria-label");
+  for(const b of document.querySelectorAll(".side button")){
+    b.title=b.querySelector("span")?.textContent||b.title;
+    b.setAttribute("aria-label",b.title);
+  }
+  const card=$("service-card");
+  card.replaceChildren(el("strong","",t("Мои сервисы")+"  ›"));
+  for(const r of ss.slice(0,4))
+    card.append(el("span","",r.name+"  ·  "+(ruleServer(r)?.name||ruleBackup(r)?.name||t("сервер удалён"))));
+  if(!ss.length)card.append(el("span","","ChatGPT   ·   YouTube   ·   Netflix"),el("span","",t("Подобрать серверы")));
+  if(serviceHint)card.append(el("span","",serviceHint));
+}
+let serviceHint="",checkingServices=false;
+$("service-card").onclick=()=>{$("btn-pick").click();};
+const periodic=el("input");
+periodic.type="checkbox";
+periodic.checked=load("periodic")==="yes";
+const periodicLabel=el("label","check",t("Каждые 30 минут проверять настроенные сервисы через видимые серверы при открытом окне. Расходует трафик."));
+periodicLabel.prepend(periodic);
+pickOptions.after(periodicLabel);
+periodic.onchange=()=>{
+  store("periodic",periodic.checked?"yes":"no");
+  if(!periodic.checked){serviceHint="";dashboardRender(V.settings.site_servers);}
+};
+async function recheckServices(){
+  if(!periodic.checked||!V||busy||document.hidden||serviceScan?.active||pickScan?.active||checkingServices||document.querySelector("dialog[open]"))return;
+  checkingServices=true;
+  try{
+    const info=await servicesInfo();
+    const pairs=info.map(x=>[x,V.settings.site_servers.find(r=>r.name===x.name&&JSON.stringify(r.sites)===JSON.stringify(x.sites))]).filter(([,r])=>r);
+    if(!pairs.length||document.querySelector("dialog[open]"))return;
+    const keys=pairs.map(([x])=>x.key);
+    const progress=new Channel();
+    progress.onmessage=()=>{};
+    const [stopped,preview]=await invoke("scan_services",{keys,subId:null,recommend:true,progress});
+    if(stopped||!periodic.checked)return;
+    const changed=pairs.some(([x,r])=>{
+      const choice=preview.choices.find(c=>c.key===x.key);
+      return !choice || choice.rule.server!==r.server || choice.rule.sub!==r.sub;
+    });
+    serviceHint=changed?t("Проверь подбор. Результаты изменились.") : t("Проверка завершена");
+    if(changed)toast(serviceHint);
+    dashboardRender(V.settings.site_servers);
+  }catch{serviceHint=t("Проверка не завершена");}
+  finally{checkingServices=false;}
+}
+setInterval(recheckServices,1800000);
+function quickFind(){
+  if(!V||busy||document.querySelector("dialog[open]"))return;
+  const d=dashPanel(t("Быстрый поиск")),query=el("input"),results=el("div");
+  query.placeholder=t("Сервер или действие");
+  d.append(query,results);
+  query.focus();
+  const options=[
+    [t("Маршрут сайта"),routeLookup],[t("Профили"),()=>profiles()],
+    [t("Оформление"),()=>$("appearance").click()],[t("Мои сервисы"),()=>$("btn-pick").click()],
+    [t("Настройки"),()=>$("btn-settings").click()],
+    ...shown().sort((a,b)=>favorite(b)-favorite(a)).map(s=>[(favorite(s)?"★ ":"")+s.name+(s.group?" · "+s.group:""),async()=>{
+      if(busy)return;
+      setBusy(true);
+      try{V=await call("select_server",{id:s.id});showPage("home");}
+      catch{await refresh();}finally{setBusy(false);}
+    }])
+  ];
+  query.oninput=()=>{
+    results.replaceChildren();
+    for(const [label,action] of options.filter(([label])=>label.toLowerCase().includes(query.value.toLowerCase())).slice(0,50))
+      dashAction(d,label,action,results);
+  };
+  query.onkeydown=e=>{if(e.key==="Enter")results.firstChild?.click();};
+  query.oninput();
+}
+$("quick").onclick=quickFind;
+addEventListener("keydown",e=>{
+  if(e.ctrlKey&&(e.key==="k"||e.code==="KeyK")){e.preventDefault();quickFind();}
 });

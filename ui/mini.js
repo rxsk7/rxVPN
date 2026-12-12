@@ -2,6 +2,19 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
+function miniTheme() {
+  document.documentElement.dataset.theme = localStorage.getItem("rxvpn.design") || "alpine";
+}
+miniTheme();
+addEventListener("storage", miniTheme);
+document.querySelector(".m-brand").onmousedown = e => { if (!e.button) invoke("drag_mini"); };
+$("m-pin").onmouseenter = () => { $("m-pin").title = t("Закрепить мини-окно"); };
+$("m-pin").onclick = async () => {
+  const pinned = $("m-pin").getAttribute("aria-pressed") !== "true";
+  await invoke("pin_mini", { pinned });
+  $("m-pin").setAttribute("aria-pressed", String(pinned));
+  $("m-pin").textContent = pinned ? "◆" : "◇";
+};
 
 let V = null;          // состояние из Rust (View)
 let busy = false;      // ждём ответа на «Подключить / Отключить»
@@ -34,8 +47,9 @@ function clock(ms) {
 
 // GIF с лавиной — только пока подключаемся; каждый раз с первого кадра.
 let gifShown = false;
+document.addEventListener("visibilitychange",renderAvalanche);
 function renderAvalanche() {
-  const want = busy && connecting && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const want = !document.hidden && busy && connecting && !matchMedia("(prefers-reduced-motion: reduce)").matches;
   $("btn-connect").classList.toggle("connecting", want);
   if (want === gifShown) return;
   gifShown = want;

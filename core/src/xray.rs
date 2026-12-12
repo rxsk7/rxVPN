@@ -71,6 +71,8 @@ impl Default for Rule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// auto, latency или speed. Не меняет доступность и фильтры узлов.
+    pub auto_priority: String,
     /// SOCKS5 порт. По умолчанию не 10808, чтобы не драться с Happ/v2rayN.
     pub socks_port: u16,
     /// HTTP порт (его ставим в системный прокси Windows).
@@ -522,6 +524,7 @@ pub enum AppsMode {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            auto_priority: "auto".into(),
             socks_port: 10900,
             http_port: 10901,
             route: RouteMode::BypassRu,
@@ -983,6 +986,9 @@ pub fn parse_hosts(lines: &[String]) -> Result<serde_json::Map<String, Value>, S
 
 /// Проверить настройки DNS и маршрутизации, которые человек мог ввести руками.
 pub fn validate_settings(s: &Settings) -> Result<(), String> {
+    if !matches!(s.auto_priority.as_str(), "auto" | "latency" | "speed") {
+        return Err(trs!("Неизвестный приоритет сервера").into());
+    }
     if crate::i18n::sanitize(&s.lang) != s.lang {
         return Err(trs!("Язык: неизвестное значение").into());
     }

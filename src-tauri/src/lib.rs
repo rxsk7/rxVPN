@@ -1,6 +1,7 @@
 //! Tauri-обёртка: команды, которые дёргает интерфейс (ui/app.js), трей,
 //! автозапуск, монитор (скорость, проверка связи, «Авто») и уведомления.
 
+mod dashboard;
 mod dohui;
 mod notify;
 mod pauseui;
@@ -343,6 +344,9 @@ fn tg_view(st: &AppState) -> TgView {
 
 #[derive(Serialize)]
 struct View {
+    favorites: Vec<(String, String)>,
+    sub_changes: HashMap<String, Vec<rxvpn_core::store::SubscriptionChange>>,
+    undo_sub: Option<String>,
     servers: Vec<ServerView>,
     /// «Скрыть мёртвые», «убрать дубли».
     list_filter: filter::ListFilter,
@@ -659,6 +663,9 @@ fn view(st: &AppState) -> View {
     let dns_leak = st.dns_leak.load(Ordering::SeqCst);
     let paused = pauseui::current(st);
     View {
+        favorites: s.favorites.clone(),
+        sub_changes: s.sub_changes.clone(),
+        undo_sub: s.previous_sub.as_ref().map(|p| p.id.clone()),
         health,
         servers: s
             .servers
@@ -1234,7 +1241,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
                     nodes
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, n)| t.get(&n.id).map(|ms| (i, stats.auto_key(&n.id, now, *ms))))
+                        .filter_map(|(i, n)| t.get(&n.id).map(|ms| (i, stats.rank(&n.id, now, *ms, &settings.auto_priority))))
                         .min_by_key(|x| x.1)
                         .map(|x| x.0)
                 })
@@ -1481,10 +1488,11 @@ fn ensure_tor(app: &AppHandle, st: &AppState, s: &Settings, spare_up: u16) -> Op
 /// Лучшая живая замена (правила — в `net::pick_alive_by`): среди живых — по
 /// надёжности за неделю, задержке и скорости (`stats::auto_key`).
 fn best_alive(st: &AppState, v: &net::Vars, info: &RunInfo, bad: &HashMap<String, i64>, exclude: Option<&str>) -> Option<String> {
+    let priority = st.store.lock().unwrap().settings.auto_priority.clone();
     let stats = st.stats.lock().unwrap();
     let now = unix_now();
     net::pick_alive_by(&v.observatory, info.nodes.iter().map(|(t, ..)| t.as_str()), bad, exclude, |tag, delay| match info.id_of(tag) {
-        Some(id) => stats.auto_key(&id, now, delay),
+        Some(id) => stats.rank(&id, now, delay, &priority),
         None => rxvpn_core::stats::auto_key(delay, None, None),
     })
 }
@@ -3420,6 +3428,7 @@ async fn auto_repick(app: &AppHandle, my: u64) {
 // ---------------- трей и окно ----------------
 
 /// Когда мини-окно спряталось от потери фокуса (мс с начала эпохи).
+static MINI_PIN: AtomicBool = AtomicBool::new(false);
 static MINI_HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
 /// После Windows double-click приходит ещё одно отпускание левой кнопки.
 static SKIP_TRAY_RELEASE: AtomicBool = AtomicBool::new(false);
@@ -3581,9 +3590,9 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let st = app.state::<AppState>();
     let connected = is_connected(&st);
     let servers = visible_servers(&st); // как в окне: без скрытых фильтрами
-    let (subs, selected, settings) = {
+    let (subs, selected, settings, favorites) = {
         let s = st.store.lock().unwrap();
-        (s.subscriptions.clone(), s.selected.clone(), s.settings.clone())
+        (s.subscriptions.clone(), s.selected.clone(), s.settings.clone(), s.favorites.clone())
     };
     let auto = st.run.lock().unwrap().as_ref().is_some_and(|r| r.auto);
     let zname = zapret_running_name(&st);
@@ -3649,6 +3658,15 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         }
         Ok(())
     };
+    let stars: Vec<_> = servers.iter().filter(|n| favorites.iter().any(|(id, sub)| {
+        n.id == *id && n.sub_id.as_deref().unwrap_or("") == sub
+    })).collect();
+    if !stars.is_empty() {
+        for n in stars.iter().take(12) {
+            srv.append(&MenuItem::with_id(app, format!("star:{}", n.id), format!("★ {}", menu_text(&n.name)), true, None::<&str>)?)?;
+        }
+        srv.append(&PredefinedMenuItem::separator(app)?)?;
+    }
     if groups.len() == 1 {
         add_items(&srv, &groups[0].1)?;
     } else {
@@ -3672,12 +3690,16 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     mode.append(&CheckMenuItem::with_id(app, "mode:proxy", trs!("Прокси"), true, !settings.zapret && !settings.tun, None::<&str>)?)?;
     mode.append(&CheckMenuItem::with_id(app, "mode:tun", trs!("TUN · все программы"), true, !settings.zapret && settings.tun, None::<&str>)?)?;
     mode.append(&CheckMenuItem::with_id(app, "mode:zapret", trs!("Zapret · без VPN"), true, settings.zapret, None::<&str>)?)?;
+    let profiles = Submenu::with_id(app, "profiles", trs!("Профили"), true)?;
+    for (key, title) in [("work", trs!("Работа")), ("games", trs!("Игры")), ("video", trs!("Видео")), ("global", trs!("Весь интернет")), ("custom", trs!("Свой профиль"))] {
+        profiles.append(&MenuItem::with_id(app, format!("profile:{key}"), title, true, None::<&str>)?)?;
+    }
     let ads = CheckMenuItem::with_id(app, "ads", trs!("Блокировать рекламу"), true, settings.block_ads, None::<&str>)?;
 
     let show = MenuItem::with_id(app, "show", trs!("Открыть rxvpn"), true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", trs!("Выход"), true, None::<&str>)?;
     let (sep1, sep2) = (PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?);
-    Menu::with_items(app, &[&status, &toggle, &pause_menu, &sep1, &srv, &route, &mode, &ads, &sep2, &show, &quit])
+    Menu::with_items(app, &[&status, &toggle, &pause_menu, &sep1, &srv, &route, &mode, &profiles, &ads, &sep2, &show, &quit])
 }
 
 /// Отключить всё: VPN, kill switch, zapret, подбор и DNS (DNS — в фоне: netsh — секунды).
@@ -3742,12 +3764,21 @@ fn on_tray_menu(app: &AppHandle, id: &str) {
             }
         }
         _ => {
-            if let Some(sid) = id.strip_prefix("srv:").map(str::to_string) {
+            if let Some(key) = id.strip_prefix("profile:") {
+                show_main(app);
+                let _ = app.emit_to("main", "profile-select", key);
+                return;
+            }
+            if let Some(sid) = id.strip_prefix("srv:").or_else(|| id.strip_prefix("star:")).map(str::to_string) {
+                let favorite = id.starts_with("star:");
                 reset_auto(app.state::<AppState>().inner());
                 tray_apply(app, trs!("сервер"), false, move |s| {
                     // id из меню — только тот, что мы сами туда положили; но
                     // сервер могли удалить, пока меню висело открытым.
                     let ok = sid == rxvpn_core::AUTO_ID || s.servers.iter().any(|n| n.id == sid);
+                    if favorite && !s.servers.iter().any(|n| n.id == sid && s.favorites.iter().any(|(id, sub)| {
+                        *id == sid && n.sub_id.as_deref().unwrap_or("") == sub
+                    })) { return false; }
                     ok && s.selected.replace(sid.clone()).as_deref() != Some(sid.as_str())
                 })
             }
@@ -6437,7 +6468,7 @@ pub fn run() {
             // Мини-окно прячется, как только кликнули мимо (как окна Wi-Fi и громкости у часов).
             if window.label() == "mini" {
                 match event {
-                    tauri::WindowEvent::Focused(false) => {
+                    tauri::WindowEvent::Focused(false) if !MINI_PIN.load(Ordering::SeqCst) => {
                         MINI_HIDDEN_AT.store(now_ms(), Ordering::SeqCst);
                         let _ = window.hide();
                     }
@@ -6493,6 +6524,11 @@ pub fn run() {
             delete_subscription,
             rename_subscription,
             set_server_group,
+            dashboard::toggle_favorite,
+            dashboard::quality_history,
+            dashboard::undo_subscription,
+            dashboard::pin_mini,
+            dashboard::drag_mini,
             rename_group,
             tg_set,
             tg_open,

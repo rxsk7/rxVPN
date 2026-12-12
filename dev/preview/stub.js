@@ -78,6 +78,14 @@
       return view;
     },
     get_view: () => view,
+    save_settings: ({settings})=>{view.settings=settings;return view;},
+    toggle_favorite: ({id,sub})=>{
+      view.favorites ??= [];
+      const i=view.favorites.findIndex(([a,b])=>a===id&&b===sub);
+      if(i<0)view.favorites.push([id,sub]);else view.favorites.splice(i,1);
+      return view;
+    },
+    quality_history: ()=>[{h:Math.floor(Date.now()/3600000),ok:18,fail:1,ms:770}],
     get_mini_view: () => ({ view, generation, stats: view.connected && stats?.generation === generation ? stats : null }),
     get_log: () => log,
     take_startup_action: () => null,

@@ -6,22 +6,12 @@
   <title>rxvpn</title>
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="theme.css" />
+  <link rel="stylesheet" href="design.css" />
 </head>
 <body>
   <aside class="side" id="side">
     <div class="brand">
-      <svg class="logo" viewBox="0 0 1024 1024" aria-hidden="true">
-        <defs>
-          <linearGradient id="lg-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#26262a"/><stop offset="1" stop-color="#050505"/></linearGradient>
-          <linearGradient id="lg-sh" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#d9dce2"/><stop offset="1" stop-color="#aeb3bb"/></linearGradient>
-          <clipPath id="lg-sq"><rect width="1024" height="1024" rx="228"/></clipPath>
-        </defs>
-        <g clip-path="url(#lg-sq)">
-          <rect width="1024" height="1024" fill="url(#lg-bg)"/>
-          <path fill="#fff" d="M0 1024V812l120-72 90-80 70-60 50-80 42-50 28-60 40-50 30-60 42-70 42 60 26 40 38 30 48 12 40 48 42 80 58 70 80 80 144 110V1024z"/>
-          <path fill="url(#lg-sh)" d="M512 230l42 60 26 40 38 30 48 12 40 48 42 80 58 70 80 80 144 110V1024H648l-28-170 10-150-46-170-28-150z"/>
-        </g>
-      </svg><span>rxvpn</span>
+      <svg class="logo" viewBox="0 0 40 33" fill="currentColor" aria-hidden="true"><path d="M0 29 14 6 18 13 15 18 14 16 6 29ZM10 29 25 3 40 29H33L25 14 16 29ZM20 29 25 20 30 29Z"/></svg><span>rxvpn</span>
     </div>
     <nav class="tabs" id="tabs" aria-label="Разделы">
       <button data-page="home" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 11 12 4l9 7v9h-6v-6H9v6H3z"/></svg><span>Главная</span></button>
@@ -32,6 +22,11 @@
       <button data-page="more"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></svg><span>Ещё</span></button>
     </nav>
     <div class="side-grow"></div>
+    <div class="shortcuts">
+      <button id="quick"><b>⌕</b><span>Ctrl K</span></button>
+      <button id="profiles"><b>☷</b><span>Профили</span></button>
+      <button id="appearance"><b>◐</b><span>Alpine</span></button>
+    </div>
     <div class="status" id="status" data-state="off"><span class="dot"></span><span id="status-text">Отключено</span></div>
   </aside>
 
@@ -90,16 +85,18 @@
 
       <div class="home">
        <div class="home-main">
+        <section class="landscape">
         <div class="power-wrap">
           <button class="power" id="btn-connect" aria-label="Подключить">
             <!-- Гора K2: нет подключения — ч/б, подключаюсь — GIF с лавиной, подключено — цветная.
                  Только картинка: нажатие и логика подключения — у самой кнопки (app.js). -->
             <img class="k2" src="img/k2-mountain.png" alt="" draggable="false" aria-hidden="true" />
-            <img class="k2-anim" alt="" draggable="false" aria-hidden="true" />
+            <span id="connect-caption"></span><img class="k2-anim" alt="" draggable="false" aria-hidden="true" />
           </button>
         </div>
         <div class="power-label" id="power-label">Не подключено</div>
         <div class="hero-sub" id="hero-sub">Нажми кнопку, чтобы подключиться</div>
+        </section>
         <!-- Что сейчас защищено: режим, kill switch, DNS. Пусто, пока не подключено -->
         <div class="shield hidden" id="shield"></div>
         <button class="ghost small hidden" id="btn-kill-release" title="Снять блокировку kill switch и пустить интернет без VPN">Открыть интернет без VPN</button>
@@ -144,6 +141,7 @@
        </div>
 
        <div class="home-side">
+        <button id="service-card"></button>
         <div class="speed idle" id="speed">
           <div class="speed-head">
             <span class="label">Скорость</span>
@@ -394,8 +392,10 @@
             <button type="button" class="primary small hidden" id="btn-wn-apply">Обновить</button>
           </div>
           <p class="hint hidden" id="wn-available"></p>
-          <h3>0.22.0</h3>
-          <button class="wn-row" data-go="routes:btn-pick"><span>0.22.0: подбор основного и запасного серверов для каждого сервиса</span><span class="nav-meta">Мои сервисы</span></button>
+          <h3>1.1.0</h3>
+          <button class="wn-row" data-go="home:appearance"><span>1.1.0 · Alpine, Aurora, Obsidian</span><span class="nav-meta">Оформление</span></button>
+          <button class="wn-row" data-go="servers"><span>Избранное и история качества</span><span class="nav-meta">Сервера</span></button>
+          <button class="wn-row" data-go="routes:btn-pick"><span>1.1.0: подбор основного и запасного серверов для каждого сервиса</span><span class="nav-meta">Мои сервисы</span></button>
           <h3>0.21.3</h3>
           <button class="wn-row" data-go="servers:btn-server-catalog"><span>0.21.3: раздел «Серверы rxVPN» с карточкой Gemini</span><span class="nav-meta">Сервера ›</span></button>
           <button class="wn-row" data-go="servers:btn-filters"><span>0.21.3: проверка Gemini и других сервисов на нескольких серверах</span><span class="nav-meta">Сервера → Фильтры ›</span></button>

@@ -131,6 +131,13 @@ fn plural_days(n: i64) -> &'static str {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Store {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sub_changes: HashMap<String, Vec<SubscriptionChange>>,
+    // Только последняя замена в текущем процессе. Секреты старых узлов на диск не пишем.
+    #[serde(skip)]
+    pub previous_sub: Option<PreviousSub>,
     #[serde(default)]
     pub servers: Vec<Node>,
     #[serde(default)]
@@ -148,6 +155,22 @@ pub struct Store {
     /// «Скрыть мёртвые», «убрать дубли» — для всех серверов.
     #[serde(default)]
     pub list_filter: crate::filter::ListFilter,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionChange {
+    pub at: i64,
+    pub added: usize,
+    pub removed: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviousSub {
+    pub id: String,
+    old: Vec<Node>,
+    selection: Option<String>,
+    after: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -475,6 +498,10 @@ impl Store {
             res.errors.push(trs!("в подписке нет ни одного рабочего сервера").into());
             return res;
         }
+        if !self.subscriptions.iter().any(|x| x.id == sub_id) {
+            return res;
+        }
+        let previous: Vec<_> = self.servers.iter().filter(|n| n.sub_id.as_deref() == Some(sub_id)).cloned().collect();
         self.servers.retain(|n| n.sub_id.as_deref() != Some(sub_id));
         let mut have: HashSet<String> = self.servers.iter().map(|n| n.id.clone()).collect();
         for mut n in nodes {
@@ -486,6 +513,30 @@ impl Store {
             self.servers.push(n);
             res.added += 1;
         }
+        let incoming = &self.servers[self.servers.len()-res.added..];
+        if incoming.is_empty() {
+            self.servers.extend(previous);
+            res.errors.push(trs!("В подписке остались только дубли. Сохранил прежние серверы.").into());
+            return res;
+        }
+        if incoming != previous.as_slice() {
+            let ids: HashSet<_> = previous.iter().map(|n| &n.id).collect();
+            let shared = incoming.iter().filter(|n| ids.contains(&n.id)).count();
+            let changes = self.sub_changes.entry(sub_id.into()).or_default();
+            changes.insert(0, SubscriptionChange {
+                at: now, added: incoming.len() - shared, removed: previous.len() - shared, total: incoming.len(),
+            });
+            changes.truncate(20);
+            if !previous.is_empty() {
+                if incoming.len() * 2 < previous.len() {
+                    res.errors.push(trs!("Исчезло больше половины серверов. Проверь историю подписки.").into());
+                }
+                self.previous_sub = Some(PreviousSub {
+                    id: sub_id.into(), old: previous, selection: self.selected.clone(),
+                    after: incoming.iter().map(|n| n.id.clone()).collect(),
+                });
+            }
+        }
         if let Some(s) = self.subscriptions.iter_mut().find(|s| s.id == sub_id) {
             s.updated_at = Some(now);
         }
@@ -493,7 +544,25 @@ impl Store {
         res
     }
 
+    pub fn undo_subscription(&mut self, sub_id: &str, now: i64) -> Result<(), String> {
+        let p = self.previous_sub.as_ref().filter(|p| p.id == sub_id).ok_or(trs!("Нет сохранённого списка серверов"))?;
+        let current = self.servers.iter().filter(|n| n.sub_id.as_deref() == Some(sub_id)).map(|n| &n.id);
+        let other: HashSet<_> = self.servers.iter().filter(|n| n.sub_id.as_deref() != Some(sub_id)).map(|n| &n.id).collect();
+        if !current.eq(p.after.iter()) || p.old.iter().any(|n| other.contains(&n.id)) {
+            return Err(trs!("Список серверов изменился. Восстановление отменено.").into());
+        }
+        let p = self.previous_sub.take().unwrap();
+        let revisit = p.selection.filter(|id| p.old.iter().any(|n| n.id == *id) && !p.after.contains(id));
+        self.apply_parsed(sub_id, p.old, vec![], now);
+        self.previous_sub = None;
+        if let Some(id) = revisit { self.selected = Some(id); }
+        Ok(())
+    }
+
     pub fn remove_subscription(&mut self, sub_id: &str) {
+        self.sub_changes.remove(sub_id);
+        if self.previous_sub.as_ref().is_some_and(|p| p.id == sub_id) { self.previous_sub = None; }
+        self.favorites.retain(|(_, sub)| sub != sub_id);
         self.subscriptions.retain(|s| s.id != sub_id);
         self.warp.retain(|w| w.via_sub != sub_id);
         self.servers.retain(|n| n.sub_id.as_deref() != Some(sub_id));
@@ -870,6 +939,24 @@ mod tests {
         let r = s.apply_subscription(&id, "", 3);
         assert_eq!(r.added, 0);
         assert_eq!(s.servers.len(), 1);
+    }
+
+    #[test]
+    fn subscription_undo_is_local_and_bound_to_the_source() {
+        let mut s = Store::default();
+        let id = s.add_subscription("", "https://p.example/sub");
+        s.apply_subscription(&id, "trojan://oldsecret@a.example:443#1", 1);
+        let old = s.servers.clone();
+        s.apply_subscription(&id, "trojan://next@b.example:443#2", 2);
+        assert_eq!(s.sub_changes[&id][0].removed, 1);
+        assert_eq!(s.sub_changes[&id][0].added, 1);
+        assert!(!serde_json::to_string(&s).unwrap().contains("oldsecret"));
+        assert!(s.undo_subscription("foreign", 3).is_err());
+        s.undo_subscription(&id, 3).unwrap();
+        assert_eq!(s.servers, old);
+        assert!(s.undo_subscription(&id, 4).is_err());
+        s.remove_subscription(&id);
+        assert!(s.sub_changes.is_empty());
     }
 
     #[test]

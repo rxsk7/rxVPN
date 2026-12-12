@@ -82,12 +82,30 @@ def audit_windows(features=()):
 
 def stage_release(built, ver, prev, key, pub, notes, stage):
     portable = os.path.join(stage, "rxvpn")
-    shutil.copytree(os.path.join(DIST, "rxvpn"), portable)
+    # Copy only distribution assets. A portable installation may also hold private data.
+    from pathlib import Path
+    source = Path(DIST) / "rxvpn"
+    assets = ["README.txt", "WebView2Loader.dll"] + [
+        "data/core/" + name for name in (
+            "core.sha256", "geoip-ru.dat", "geoip.dat", "geosite-ru.dat", "geosite.dat",
+            "LICENSE", "LICENSE-Wintun", "wintun.dll", "xray.exe",
+        )
+    ]
+    for name in assets:
+        src = source / name
+        dst = Path(portable) / name
+        if not src.is_file() or src.is_symlink() or src.resolve() != source.resolve() / name:
+            die(f"проверь файл поставки {name}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
     exe = os.path.join(portable, "rxvpn.exe")
     shutil.copyfile(built, exe)
     zip_path = os.path.join(stage, f"rxvpn-portable-{ver}.zip")
     run([sys.executable, "dev/pack.py", portable, zip_path])
     with zipfile.ZipFile(zip_path) as archive:
+        expected = sorted("rxvpn/" + name for name in assets + ["rxvpn.exe"])
+        if sorted(archive.namelist()) != expected:
+            die("неожиданный состав ZIP")
         with archive.open("rxvpn/rxvpn.exe") as zipped:
             if hashlib.file_digest(zipped, "sha256").hexdigest() != sha256(exe):
                 die("rxvpn.exe в архиве отличается от файла для обновления")

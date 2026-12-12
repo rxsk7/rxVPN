@@ -189,6 +189,15 @@ impl Stats {
         auto_key(ms, self.score(id, now).map(|s| s.pct), self.speed(id, now))
     }
 
+    pub fn rank(&self, id: &str, now: i64, ms: u64, priority: &str) -> (u8, u64) {
+        let (tier, score) = self.auto_key(id, now, ms);
+        (tier, match priority {
+            "latency" => ms,
+            "speed" => ms.saturating_add(score.saturating_sub(ms).saturating_mul(8)),
+            _ => score,
+        })
+    }
+
     /// Последняя проверка (за сутки) — «не отвечает».
     pub fn is_dead(&self, id: &str, now: i64) -> bool {
         self.dead.get(id).is_some_and(|t| now - t < DEAD_TTL)
@@ -260,6 +269,19 @@ mod tests {
         assert_eq!(s.score("b", now).unwrap().pct, 0);
         s.prune(now, &HashSet::from(["a"]));
         assert!(s.nodes.contains_key("a") && !s.nodes.contains_key("b"));
+    }
+
+    #[test]
+    fn profile_ranking_preserves_reliability() {
+        let mut stats = Stats::default();
+        let now = 1700000000;
+        stats.record_speed("node", now, 10.0);
+        let default = stats.auto_key("node", now, 35);
+        assert_eq!(stats.rank("node", now, 35, "auto"), default);
+        assert_eq!(stats.rank("node", now, 35, "latency"), (default.0, 35));
+        let speed = stats.rank("node", now, 35, "speed");
+        assert_eq!(speed.0, default.0);
+        assert!(speed.1 > default.1);
     }
 
     #[test]
