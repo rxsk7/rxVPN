@@ -50,6 +50,8 @@ pub struct ServiceResult {
     /// true — работает, false — нет, None — не понять (сеть, признаки устарели).
     pub ok: Option<bool>,
     pub detail: String,
+    /// Время всей проверки сервиса, включая TLS и получение страницы. Это не ping.
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -98,7 +100,7 @@ async fn get(c: &reqwest::Client, url: &str, headers: &[(&str, &str)]) -> Option
     }
     let r = rq.send().await.ok()?;
     let (status, final_url) = (r.status().as_u16(), r.url().to_string());
-    let body = crate::net::read_capped(r, READ_MAX).await.unwrap_or_default();
+    let body = crate::net::read_capped(r, READ_MAX).await.ok()?;
     Some((status, final_url, String::from_utf8_lossy(&body).into_owned()))
 }
 
@@ -118,7 +120,10 @@ pub fn judge_chatgpt(api: Option<&str>, ios: Option<&str>) -> (Option<bool>, Str
     let blocked_api = api.to_ascii_lowercase().contains("unsupported_country");
     let blocked_app = ios.contains("VPN");
     match (blocked_api, blocked_app) {
-        (false, false) => (Some(true), trs!("работает").into()),
+        (false, false) if !ios.trim().is_empty()
+            && serde_json::from_str::<serde_json::Value>(api).is_ok_and(|v| v.get("cookie_requirements").is_some()) =>
+            (Some(true), trs!("работает").into()),
+        (false, false) => (None, trs!("не понять по странице").into()),
         (true, true) => (Some(false), trs!("недоступен в этой стране").into()),
         (false, true) => (Some(false), trs!("только в браузере, приложение — нет").into()),
         (true, false) => (Some(false), trs!("только в приложении на телефоне").into()),
@@ -191,7 +196,7 @@ pub fn judge_netflix(a: Option<(u16, &str)>, b: Option<(u16, &str)>) -> (Option<
         .filter(|r| !r.is_empty() && r.len() < 40)
         .map(|r| format!(" ({r})"))
         .unwrap_or_default();
-    if a.0 == 200 || b.0 == 200 {
+    if [a, b].iter().any(|(code, body)| *code == 200 && body.contains("countryName") && !oh(body)) {
         (Some(true), tr!("работает{region}"))
     } else {
         (None, tr!("ответ {}", a.0))
@@ -199,6 +204,7 @@ pub fn judge_netflix(a: Option<(u16, &str)>, b: Option<(u16, &str)>) -> (Option<
 }
 
 async fn probe_service(c: &reqwest::Client, key: &'static str, name: &'static str) -> ServiceResult {
+    let start = std::time::Instant::now();
     let (ok, detail) = match key {
         "chatgpt" => {
             let api = get(
@@ -208,7 +214,10 @@ async fn probe_service(c: &reqwest::Client, key: &'static str, name: &'static st
             );
             let ios = get(c, "https://ios.chat.openai.com/", &[]);
             let (api, ios) = tokio::join!(api, ios);
-            judge_chatgpt(api.as_ref().map(|x| x.2.as_str()), ios.as_ref().map(|x| x.2.as_str()))
+            judge_chatgpt(
+                api.as_ref().filter(|x| x.0 == 200 || x.2.contains("unsupported_country")).map(|x| x.2.as_str()),
+                ios.as_ref().filter(|x| x.0 == 200 || x.2.contains("VPN")).map(|x| x.2.as_str()),
+            )
         }
         "gemini" => {
             let (page, sign_in) = tokio::join!(
@@ -220,14 +229,14 @@ async fn probe_service(c: &reqwest::Client, key: &'static str, name: &'static st
                 sign_in.as_ref().map(|(code, url, body)| (*code, url.as_str(), body.as_str())),
             )
         }
-        "youtube" => judge_youtube(get(c, "https://www.youtube.com/premium", &[]).await.as_ref().map(|x| x.2.as_str())),
+        "youtube" => judge_youtube(get(c, "https://www.youtube.com/premium", &[]).await.as_ref().filter(|x| x.0 == 200).map(|x| x.2.as_str())),
         "netflix" => {
             let (a, b) = tokio::join!(get(c, "https://www.netflix.com/title/81280792", &[]), get(c, "https://www.netflix.com/title/70143836", &[]));
             judge_netflix(a.as_ref().map(|x| (x.0, x.2.as_str())), b.as_ref().map(|x| (x.0, x.2.as_str())))
         }
         _ => (None, trs!("не ответил").into()),
     };
-    ServiceResult { key, name, ok, detail }
+    ServiceResult { key, name, ok, detail, elapsed_ms: start.elapsed().as_millis() as u64 }
 }
 
 async fn probe_services(c: &reqwest::Client, keys: &[&str]) -> Vec<ServiceResult> {
@@ -269,6 +278,9 @@ mod tests {
         assert_eq!(judge_chatgpt(Some("{\"cookie_requirements\":1}"), Some("<html>ok</html>")).0, Some(true));
         assert_eq!(judge_chatgpt(Some("{\"error\":\"unsupported_country\"}"), Some("Please disable VPN")).0, Some(false));
         assert_eq!(judge_chatgpt(None, Some("x")).0, None);
+        assert_eq!(judge_chatgpt(Some(""), Some("")).0, None);
+        assert_eq!(judge_chatgpt(Some("<html>error</html>"), Some("ok")).0, None);
+        assert_eq!(judge_netflix(Some((200, "")), Some((200, ""))).0, None);
         let (ok, d) = judge_youtube(Some("\"INNERTUBE_CONTEXT_GL\":\"NL\" ... Ad-free videos"));
         assert_eq!((ok, d.as_str()), (Some(true), "работает (регион NL)"));
         assert_eq!(judge_youtube(Some("Premium is not available in your country")).0, Some(false));

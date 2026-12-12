@@ -5,6 +5,7 @@ mod dohui;
 mod notify;
 mod pauseui;
 mod reportui;
+mod service_pick;
 mod feedback;
 mod updui;
 mod vpsui;
@@ -167,6 +168,7 @@ struct AppState {
     /// Идёт проверка сервисов через сервер.
     svc_busy: AtomicBool,
     svc_scan_stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    service_pick: Mutex<Option<service_pick::Pending>>,
     /// Идёт операция со своим сервером (установка, друзья…).
     vps_busy: AtomicBool,
     /// Tor на Arti (живёт между перезапусками Xray: подключение к сети Tor — долгое).
@@ -4413,8 +4415,9 @@ async fn scan_services(
     st: State<'_, AppState>,
     keys: Vec<String>,
     sub_id: Option<String>,
+    recommend: Option<bool>,
     progress: tauri::ipc::Channel<ServiceScanEvent>,
-) -> Res<bool> {
+) -> Res<(bool, Option<service_pick::Preview>)> {
     let keys: Vec<_> = services::SERVICES.iter().map(|x| x.0).filter(|key| keys.iter().any(|k| k == key)).collect();
     if keys.is_empty() {
         return Err(trs!("Выбери хотя бы один сервис").into());
@@ -4430,9 +4433,12 @@ async fn scan_services(
     let nodes: Vec<_> = visible_servers(&st).into_iter()
         .filter(|node| sub_id.as_deref().is_none_or(|id| node.sub_id.as_deref() == Some(id)))
         .collect();
-    let (mask, tweaks) = {
+    let recommend = recommend.unwrap_or(false);
+    let mut replies = HashMap::new();
+    st.service_pick.lock().unwrap().take();
+    let (mask, tweaks, before) = {
         let s = st.store.lock().unwrap();
-        (rxvpn_core::xray::finalmask(&s.settings), s.settings.node_tweaks.clone())
+        (rxvpn_core::xray::finalmask(&s.settings), s.settings.node_tweaks.clone(), s.settings.site_servers.clone())
     };
     let (stop, mut cancelled) = tokio::sync::oneshot::channel();
     *st.svc_scan_stop.lock().unwrap() = Some(stop);
@@ -4440,6 +4446,9 @@ async fn scan_services(
         progress.send(ServiceScanEvent::Started(nodes.len())).map_err(|e| e.to_string())?;
         let scan = batch::check_services_batch(&st.paths.core, &nodes, &keys, mask.as_ref(), &tweaks, |r| {
             verify_probe_run(&st, generation)?;
+            if recommend && r.error.is_none() {
+                replies.insert(r.id.clone(), r.services.clone());
+            }
             progress.send(ServiceScanEvent::Result(r)).map_err(|e| e.to_string())
         });
         tokio::pin!(scan);
@@ -4454,7 +4463,15 @@ async fn scan_services(
         }
     }.await;
     st.svc_scan_stop.lock().unwrap().take();
-    result
+    let stopped = result?;
+    if stopped || !recommend {
+        return Ok((stopped, None));
+    }
+    verify_probe_run(&st, generation)?;
+    let pending = service_pick::Pending::build(&keys, &nodes, &replies, &st.stats.lock().unwrap(), before, generation);
+    let preview = pending.preview.clone();
+    *st.service_pick.lock().unwrap() = Some(pending);
+    Ok((false, Some(preview)))
 }
 
 #[tauri::command]
@@ -4550,22 +4567,27 @@ fn services_list() -> Vec<ServiceInfo> {
 
 /// «Сайт → свой сервер»: запомнить у каждого правила подписку его сервера —
 /// сервер узнаётся по паре (id, подписка), не по одному id (его можно подделать).
-fn bind_site_servers(s: &mut Settings, servers: &[Node]) {
-    for r in &mut s.site_servers {
-        if let Some(n) = servers.iter().find(|n| n.id == r.server) {
-            r.sub = n.sub_id.clone().unwrap_or_default();
+fn bind_site_servers(s: &mut Settings, servers: &[Node], old: &Settings) {
+    // Сохранение посторонней настройки не должно привязывать старое правило
+    // к другой подписке, даже если у неё появился тот же id.
+    let bind = |id: &str, sub: &mut String| {
+        if id.is_empty() {
+            sub.clear();
+        } else if let Some(n) = servers.iter().find(|n| n.id == id) {
+            *sub = n.sub_id.clone().unwrap_or_default();
         }
-        if r.backup.is_empty() {
-            r.backup_sub.clear();
-        } else if let Some(n) = servers.iter().find(|n| n.id == r.backup) {
-            r.backup_sub = n.sub_id.clone().unwrap_or_default();
+    };
+    for r in &mut s.site_servers {
+        let same = |x: &rxvpn_core::SiteServer| x.name == r.name && x.sites == r.sites;
+        if !old.site_servers.iter().any(|x| same(x) && x.server == r.server && x.sub == r.sub) {
+            bind(&r.server, &mut r.sub);
+        }
+        if !old.site_servers.iter().any(|x| same(x) && x.backup == r.backup && x.backup_sub == r.backup_sub) {
+            bind(&r.backup, &mut r.backup_sub);
         }
     }
-    // Сервер для белых списков — тоже по паре (id, подписка).
-    if s.wl_server.is_empty() {
-        s.wl_server_sub.clear();
-    } else if let Some(n) = servers.iter().find(|n| n.id == s.wl_server) {
-        s.wl_server_sub = n.sub_id.clone().unwrap_or_default();
+    if s.wl_server != old.wl_server || s.wl_server_sub != old.wl_server_sub {
+        bind(&s.wl_server, &mut s.wl_server_sub);
     }
 }
 
@@ -4593,7 +4615,7 @@ async fn site_server_add(app: AppHandle, st: State<'_, AppState>, key: String, i
                 ..Default::default()
             }),
         }
-        bind_site_servers(&mut n, &s.servers);
+        bind_site_servers(&mut n, &s.servers, &s.settings);
         validate_settings(&n)?;
         s.settings = n;
         server_name
@@ -5333,7 +5355,7 @@ async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settin
     settings.lang = old.lang.clone();
     {
         let s = st.store.lock().unwrap();
-        bind_site_servers(&mut settings, &s.servers);
+        bind_site_servers(&mut settings, &s.servers, &s.settings);
     }
     validate_settings(&settings)?;
     // Новая горячая клавиша: занята или не распознана — не сохраняем, остаётся прежняя.
@@ -6198,6 +6220,7 @@ pub fn run() {
         diag_busy: AtomicBool::new(false),
         svc_busy: AtomicBool::new(false),
         svc_scan_stop: Mutex::new(None),
+        service_pick: Mutex::new(None),
         vps_busy: AtomicBool::new(false),
         tor: Mutex::new(None),
         wl_prev: Mutex::new(None),
@@ -6478,6 +6501,7 @@ pub fn run() {
             diag_apply,
             check_services,
             scan_services,
+            service_pick::apply_service_pick,
             stop_service_scan,
             pick_tweak,
             net_now,

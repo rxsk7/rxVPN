@@ -1,4 +1,7 @@
 {
+ "Результат устарел. Повтори подбор серверов.": "These results are out of date. Run the server picker again.",
+ "Не удалось сохранить маршруты: {e}": "Could not save routes: {e}",
+ "Маршруты сохранены, но переподключение не удалось: {e}": "Routes saved, but reconnection failed: {e}",
  "Недопустимый профиль TUN.": "Invalid TUN profile.",
  "Для выборочного VPN укажи DNS через VPN с адресом, отличным от прямого DNS.": "For selective VPN, use a VPN DNS resolver with a different address from the direct resolver.",
  "Адаптер TUN не появился.": "The TUN adapter did not appear.",

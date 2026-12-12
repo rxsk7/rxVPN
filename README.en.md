@@ -27,6 +27,7 @@
 - Modern protocols: **VLESS + Reality**, xHTTP, VMess, Trojan, Shadowsocks, **Hysteria2**, **TUIC** (via sing-box).
 - Subscriptions from Marzban, Remnawave, 3x-ui and any VPN provider — with remaining traffic and expiry date.
 - **⚡ Auto** picks the fastest stable server and switches if it goes down.
+- **My services** suggests separate routes for ChatGPT, Gemini, YouTube Premium and Netflix. Choose services on the home screen and click **Find servers**. Review the domains and primary and backup servers before applying changes. Checks run on demand without signing in.
 - Modes: **Browser** (system proxy), **Whole PC** (TUN — games and any app) and **No VPN**.
 - **Pause** for 15 minutes or an hour — for your bank, then VPN comes back by itself.
 - **“Something not working?”** — pick what's wrong and rxvpn starts fixing it. There's a simple view with just the essentials.

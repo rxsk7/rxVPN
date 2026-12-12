@@ -562,6 +562,14 @@ dialog::backdrop { background: rgba(0, 0, 0, .32); backdrop-filter: blur(2px); }
 .svc-list button { padding: 3px 9px; font-size: 12px; }
 .svc-on { color: var(--green); font-size: 12px; }
 .filter-services { display: grid; gap: 8px; }
+#dlg-pick { width: min(540px, 94vw); }
+#pick-options label, .pick-result { padding: 10px 12px; border-radius: 12px; background: var(--fill); }
+#pick-options label:has(:checked), .pick-result:has(:checked) { box-shadow: inset 0 0 0 1px var(--accent); }
+#pick-results { display: grid; gap: 7px; overflow: auto; max-height: 38vh; }
+#pick-results:empty { display: none; }
+.pick-result { display: grid; gap: 4px; overflow-wrap: anywhere; font-size: 13px; }
+.pick-result details { font-size: 12px; color: var(--muted); user-select: text; }
+.pick-result summary { cursor: pointer; }
 .filter-services .grid2 { gap: 6px 16px; }
 .filter-services .hint { margin: 0; }
 .filter-service-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

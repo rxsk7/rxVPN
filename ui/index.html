@@ -194,6 +194,7 @@
               <button type="button" id="ht-diag" title="Что провайдер сделал с сайтом и что включить">Сайт не открывается?</button>
               <button type="button" id="ht-ip" title="С какого IP тебя видят сайты, утечки DNS и IPv6">Мой IP и утечки</button>
               <button type="button" id="ht-speed" title="Скорость через VPN (Cloudflare)">Скорость</button>
+              <button type="button" id="ht-pick">Мои сервисы</button>
             </div>
           </div>
           <div class="tool-group" id="tool-group-server">
@@ -297,6 +298,7 @@
           <h3 class="sec">Сайты и программы</h3>
           <div class="nav-list">
             <button class="ghost nav-row" id="btn-sites"><span>Свои сайты</span><span class="nav-meta" id="sites-count">не заданы</span></button>
+            <button class="ghost nav-row" id="btn-pick"><span>Мои сервисы</span><span class="nav-meta">Подобрать серверы</span></button>
             <button class="ghost nav-row" id="btn-sitesrv"><span>Сайт → свой сервер</span><span class="nav-meta" id="sitesrv-count">не заданы</span></button>
             <button class="ghost nav-row" id="btn-apps"><span>Программы</span><span class="nav-meta" id="apps-count">не заданы</span></button>
             <button class="ghost nav-row" id="btn-rules"><span>Правила</span><span class="nav-meta" id="rules-count">нет</span></button>
@@ -392,6 +394,8 @@
             <button type="button" class="primary small hidden" id="btn-wn-apply">Обновить</button>
           </div>
           <p class="hint hidden" id="wn-available"></p>
+          <h3>0.22.0</h3>
+          <button class="wn-row" data-go="routes:btn-pick"><span>0.22.0: подбор основного и запасного серверов для каждого сервиса</span><span class="nav-meta">Мои сервисы</span></button>
           <h3>0.21.3</h3>
           <button class="wn-row" data-go="servers:btn-server-catalog"><span>0.21.3: раздел «Серверы rxVPN» с карточкой Gemini</span><span class="nav-meta">Сервера ›</span></button>
           <button class="wn-row" data-go="servers:btn-filters"><span>0.21.3: проверка Gemini и других сервисов на нескольких серверах</span><span class="nav-meta">Сервера → Фильтры ›</span></button>
@@ -864,6 +868,25 @@
         <button type="submit" class="primary">Готово</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="dlg-pick" aria-labelledby="pick-title">
+    <div class="dlg">
+      <h2 id="pick-title">Мои сервисы</h2>
+      <p class="hint">Выбери сервисы. Проверю их через видимые серверы без входа в аккаунт и предложу маршруты с учётом стабильности, скорости и времени ответа.</p>
+      <div id="pick-options" class="grid2"></div>
+      <div class="filter-service-actions">
+        <button type="button" class="primary" id="pick-run" disabled>Подобрать серверы</button>
+        <p class="hint" id="pick-status" role="status"></p>
+      </div>
+      <div id="pick-results"></div>
+      <p id="pick-note" class="hint hidden">Отметь нужные изменения. Если подключение активно, rxVPN переподключится. Проверка не гарантирует доступ к аккаунту.</p>
+      <div class="dlg-actions">
+        <button type="button" class="ghost" id="pick-close">Закрыть</button>
+        <span class="grow"></span>
+        <button type="button" class="primary hidden" id="pick-apply" disabled>Применить выбранное</button>
+      </div>
+    </div>
   </dialog>
 
   <!-- Фильтры: страны и слова подписки + общие -->

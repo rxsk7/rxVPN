@@ -39,6 +39,14 @@
     update: q.get("upd") ? { version: "0.18.0", notes: q.get("upd") === "long" ? "Серверы из подписок с маскировкой sudoku и header-custom теперь подключаются (после обновления нажми «Обновить подписки»). На главной кнопка «Обновления» — проверить новую версию сейчас; сам rxvpn проверяет её каждые 3 часа." : "Состояние защиты на главной, kill switch переживает падение rxvpn" } : null,
   };
   const handlers = {};
+  const services = [
+    { key: "chatgpt", name: "ChatGPT", sites: ["openai.com", "chatgpt.com"] },
+    { key: "gemini", name: "Gemini", sites: ["gemini.google.com", "full:accounts.google.com"] },
+    { key: "youtube", name: "YouTube Premium", sites: ["youtube.com"] },
+    { key: "netflix", name: "Netflix", sites: ["netflix.com"] },
+  ];
+  settings.site_servers ??= [];
+  let stop = false, choices = [];
   let generation = 0;
   let stats = null;
   const log = [
@@ -46,6 +54,29 @@
     on ? "[rxvpn] подключено: 🇳🇱 Нидерланды (VLESS · Reality)" : "[rxvpn] отключено",
   ];
   const answers = {
+    services_list: () => services,
+    stop_service_scan: () => { stop = true; },
+    scan_services: async ({ keys, progress, recommend }) => {
+      stop = false;
+      const selected = services.filter((s) => keys.includes(s.key));
+      progress.onmessage({ type: "started", data: servers.length });
+      for (const server of servers) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        if (stop) return [true, null];
+        progress.onmessage({ type: "result", data: { id: server.id,
+          services: selected.map(({ key, name }) => ({ key, name, ok: key === "netflix" ? null : true })) } });
+      }
+      choices = selected.filter((s) => s.key !== "netflix").map(({ key, name, sites }, i) => ({
+        key, elapsed_ms: 420 + i * 120, rule: { name, sites, server: i ? "a2" : "a1", sub: "s1", backup: "a3", backup_sub: "s1" },
+      }));
+      return [false, recommend ? { token: "preview", choices } : null];
+    },
+    apply_service_pick: ({ keys }) => {
+      for (const { key, rule } of choices) if (keys.includes(key)) {
+        settings.site_servers = settings.site_servers.filter((r) => r.name !== rule.name).concat(rule);
+      }
+      return view;
+    },
     get_view: () => view,
     get_mini_view: () => ({ view, generation, stats: view.connected && stats?.generation === generation ? stats : null }),
     get_log: () => log,
@@ -67,6 +98,7 @@
   };
   window.__TAURI__ = {
     core: {
+      Channel: class {},
       invoke: async (cmd, args) => {
         console.debug("invoke", cmd, args);
         const f = answers[cmd];

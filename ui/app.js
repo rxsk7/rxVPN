@@ -1558,7 +1558,7 @@ serviceScanButton.onclick = async () => {
       }
       filterServiceStatus.textContent = countText();
     };
-    const stopped = await invoke("scan_services", { keys, subId: filterSub?.id ?? null, progress });
+    const [stopped] = await invoke("scan_services", { keys, subId: filterSub?.id ?? null, progress });
     filterServiceStatus.textContent = stopped ? `${t("Проверка остановлена")} · ${countText()}`
       : scan.total === 0 ? t("Нет видимых серверов для проверки") : countText();
   } catch (e) {
@@ -1777,6 +1777,138 @@ sitesForm.onsubmit = async (e) => {
   $("dlg-sites").close();
   render();
   toast(V.connected ? t("Сохранено, переподключился") : t("Сохранено"));
+};
+
+// ---------- Мои сервисы ----------
+const pickDialog = $("dlg-pick"), pickOptions = $("pick-options"), pickResults = $("pick-results");
+const pickStatus = $("pick-status"), pickRun = $("pick-run"), pickApply = $("pick-apply");
+let pickScan = null, pickToken = null, applyingPick = false;
+const checkedKeys = (root) => [...root.querySelectorAll("input:checked")].map((x) => x.value);
+
+function syncPick() {
+  const active = pickScan?.active;
+  for (const input of pickOptions.querySelectorAll("input")) input.disabled = !!active || applyingPick;
+  for (const input of pickResults.querySelectorAll("input")) input.disabled = applyingPick;
+  pickRun.textContent = active ? t("Остановить проверку") : t("Подобрать серверы");
+  pickRun.disabled = applyingPick || (active ? pickScan.stopping : !checkedKeys(pickOptions).length);
+  $("pick-close").disabled = applyingPick;
+  pickApply.disabled = applyingPick || !pickToken || !checkedKeys(pickResults).length;
+  const canApply = !!pickToken && !!pickResults.querySelector("input");
+  pickApply.classList.toggle("hidden", !canApply);
+  $("pick-note").classList.toggle("hidden", !canApply);
+}
+function clearPick() {
+  pickToken = null;
+  pickResults.replaceChildren();
+  pickStatus.textContent = "";
+  syncPick();
+}
+pickOptions.onchange = clearPick;
+pickResults.onchange = syncPick;
+$("btn-pick").onclick = $("ht-pick").onclick = async () => {
+  if (serviceScan?.active || pickScan?.active) return toast(t("Проверка уже идёт"), true);
+  clearPick();
+  pickDialog.showModal();
+  try {
+    const choices = await servicesInfo();
+    if (!pickDialog.open || pickOptions.childElementCount) return;
+    for (const { key, name } of choices) {
+      const option = el("label", "check", name);
+      option.append(Object.assign(el("input"), { type: "checkbox", value: key }));
+      pickOptions.append(option);
+    }
+    syncPick();
+  } catch (e) { pickStatus.textContent = String(e); }
+};
+
+function renderPick(keys, preview) {
+  pickToken = preview.token;
+  for (const key of keys) {
+    const info = svcInfo.find((s) => s.key === key);
+    const choice = preview.choices.find((c) => c.key === key);
+    const row = el("div", "pick-result");
+    const label = el("label", "check", info.name);
+    row.append(label);
+    pickResults.append(row);
+    const current = V.settings.site_servers.filter((r) => r.name === info.name);
+    const old = current[0];
+    if (old) row.append(el("span", "hint", t("Сейчас: {name}", { name: ruleServer(old)?.name || t("сервер удалён") })));
+    if (current.length > 1 || (old && JSON.stringify(old.sites) !== JSON.stringify(info.sites))) {
+      row.append(el("span", "hint", t("Оставлю ручное правило без изменений")));
+      continue;
+    }
+    if (!choice) {
+      row.append(el("span", "hint", t("Доступ не подтверждён. Маршрут не изменится.")));
+      continue;
+    }
+    const { rule, elapsed_ms } = choice;
+    const main = ruleServer(rule), backup = ruleBackup(rule);
+    if (!main || (rule.backup && !backup)) {
+      row.append(el("span", "hint", t("Список серверов изменился. Повтори подбор.")));
+      continue;
+    }
+    row.append(el("span", "", t("Основной: {name} · ответ за {ms} мс", { name: main.name, ms: elapsed_ms })),
+      el("span", "hint", backup ? t("Запасной: {name}", { name: backup.name }) : t("Без запасного сервера")));
+    const domains = el("details");
+    domains.append(el("summary", "", t("Домены правила")), el("span", "", rule.sites.join(", ")));
+    row.append(domains);
+    if (old && ["server", "sub", "backup", "backup_sub"].every((k) => (old[k] || "") === rule[k])) {
+      row.append(el("span", "hint", t("Уже настроено")));
+    } else {
+      label.append(Object.assign(el("input"), { type: "checkbox", value: key, checked: !old }));
+    }
+  }
+}
+
+function cancelPick() {
+  if (!pickScan?.active || pickScan.stopping) return;
+  pickScan.stopping = true;
+  if (pickScan.total != null) invoke("stop_service_scan").catch(() => {});
+  syncPick();
+}
+$("pick-close").onclick = () => pickDialog.close();
+pickDialog.oncancel = (e) => { if (applyingPick) e.preventDefault(); };
+pickDialog.onclose = () => { cancelPick(); clearPick(); };
+pickRun.onclick = async () => {
+  if (pickScan?.active) return cancelPick();
+  const keys = checkedKeys(pickOptions);
+  const scan = pickScan = { active: true, stopping: false, total: null, done: 0 };
+  clearPick();
+  pickStatus.textContent = t("Запускаю проверку…");
+  try {
+    const progress = new Channel();
+    progress.onmessage = ({ type, data }) => {
+      if (!scan.active) return;
+      if (type === "started") {
+        scan.total = data;
+        if (scan.stopping) invoke("stop_service_scan").catch(() => {});
+      } else scan.done++;
+      pickStatus.textContent = t("Проверено {done} из {total}", { done: scan.done, total: scan.total });
+    };
+    const [stopped, preview] = await invoke("scan_services", { keys, subId: null, recommend: true, progress });
+    if (!pickDialog.open) return;
+    if (stopped || scan.stopping) pickStatus.textContent = t("Проверка остановлена");
+    else if (scan.total === 0) pickStatus.textContent = t("Нет видимых серверов для проверки");
+    else renderPick(keys, preview);
+  } catch (e) { pickStatus.textContent = String(e); }
+  finally { scan.active = false; syncPick(); }
+};
+pickApply.onclick = async () => {
+  const keys = checkedKeys(pickResults);
+  if (!keys.length || !pickToken || applyingPick) return;
+  applyingPick = true;
+  syncPick();
+  pickStatus.textContent = t("Сохраняю маршруты…");
+  try {
+    V = await invoke("apply_service_pick", { token: pickToken, keys });
+    render();
+    pickDialog.close();
+    toast(t("Маршруты сохранены. Изменить их можно в «Сайт → свой сервер»."));
+  } catch (e) {
+    clearPick();
+    pickStatus.textContent = String(e);
+    await refresh();
+  } finally { applyingPick = false; syncPick(); }
 };
 
 // ---------- сервисы через сервер ----------
