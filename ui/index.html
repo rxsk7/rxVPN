@@ -1264,7 +1264,9 @@
       <p class="hint" id="feedback-status" role="status"></p>
       <details id="report-details">
         <summary>Диагностический отчёт</summary>
-        <p class="hint">Отчёт содержит версии, режим, маршруты, проверки и последние 200 строк журнала. Проверь его перед тем, как поделиться.</p>
+        <p class="hint">По умолчанию в отчёте только версии, режим и состояние подключения. Отправка сообщения не прикрепляет отчёт.</p>
+        <label class="check"><input id="report-full" type="checkbox"> Включить подробности</label>
+        <p class="hint">В подробном отчёте могут остаться домены, пути, IP, имена серверов и до 200 строк журнала. Проверь перед отправкой.</p>
         <pre class="code report-text" id="report-text">Собираю…</pre>
         <div class="dlg-actions">
           <button type="button" class="ghost" id="btn-report-copy">Скопировать</button>

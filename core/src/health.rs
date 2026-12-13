@@ -61,7 +61,7 @@ pub fn issues(i: &Inputs) -> Vec<Issue> {
         add(if *ended { "bad" } else { "warn" }, format!("«{name}»: {w}"), "subs", trs!("Открыть"));
     }
     if i.dns_leak {
-        add("warn", trs!("Последняя проверка нашла утечку DNS").into(), "dns", trs!("Проверить"));
+        add("warn", trs!("Проверь, какие DNS отвечают").into(), "dns", trs!("Проверить"));
     }
     if i.lists_stale {
         add("warn", trs!("Списки блокировок старше недели").into(), "lists", trs!("Обновить"));

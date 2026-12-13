@@ -1262,9 +1262,9 @@ async function runIp() {
     if (r.direct) box.append(ipCard(r.connected ? t("Без VPN — твой провайдер") : t("Сейчас (VPN выключен)"), r.direct));
     if (r.tun) box.append(el("p", "hint", t("Режим «Все программы»: весь трафик компа идёт через rxvpn — «без VPN» не меряю.")));
     const v6 = {
-      no_ipv6: ["ok", t("IPv6: не работает — утечки через него нет.")],
-      tunneled: ["ok", t("IPv6: идёт через VPN{seen}.", { seen: r.v6.seen ? t(" (сайты видят {seen})", { seen: r.v6.seen }) : "" })],
-      leak: ["bad", t("IPv6: УТЕЧКА — сайты видят твой настоящий адрес {seen}. Отключи IPv6 у сетевой карты (Свойства адаптера → снять «IP версии 6») и переподключись.", { seen: r.v6.seen })],
+      no_ipv6: ["", t("IPv6 не подтверждён. Отсутствие ответа не исключает утечку.")],
+      tunneled: ["", t("IPv6 при включённом TUN{seen}. Проверь адрес выхода.", { seen: r.v6.seen ? t(" (сайты видят {seen})", { seen: r.v6.seen }) : "" })],
+      leak: ["bad", t("Возможная утечка IPv6. Адрес {seen} совпадает с локальной сетью. Проверь маршруты.", { seen: r.v6.seen })],
       direct: ["", t("IPv6: есть ({seen}). Браузер идёт через прокси VPN, а программы без прокси — напрямую. Нужны все программы через VPN — режим «Все программы».", { seen: r.v6.seen })],
     }[r.v6.verdict];
     if (v6) box.append(el("p", "hint " + v6[0], v6[1]));
@@ -1320,9 +1320,9 @@ async function runSpeed() {
       (x.up_error ? t(" · загрузка: {up_error}", { up_error: x.up_error }) : "");
     $("real-res").className = "delay-res";
     $("real-res").textContent = `↓ ${fmtMbps(x.down_mbps)} · ↑ ${fmtMbps(x.up_mbps)}`;
-  } catch {
+  } catch (e) {
     $("st-down").textContent = t("не вышло");
-    $("st-meta").textContent = t("Подробности в логе");
+    $("st-meta").textContent = String(e);
   } finally {
     speedBusy = false;
     btn.disabled = false;
@@ -2524,6 +2524,10 @@ function feedbackButtons() {
 }
 async function openReport(error, showDetails = !!error) {
   const pre = $("report-text");
+  const full = $("report-full");
+  full.checked = false;
+  full.disabled = true;
+  full.onchange = () => showReportPreview(error);
   pre.textContent = t("Собираю…");
   $("report-details").open = showDetails;
   $("btn-report-copy").disabled = $("btn-report-save").disabled = true;
@@ -2536,12 +2540,27 @@ async function openReport(error, showDetails = !!error) {
       if (!feedbackOptions.chat) $("feedback-status").textContent += " " + t("Чат с ботом пока не подключён.");
     } catch {} finally { feedbackButtons(); }
   }
-  try {
-    pre.textContent = await call("problem_report", { error: error || null });
-    $("btn-report-copy").disabled = $("btn-report-save").disabled = false;
-  } catch (e) { pre.textContent = t("Отчёт не собрался: ") + e; }
+  await showReportPreview(error);
 }
-$("feedback-text").oninput = feedbackButtons;
+let reportSeq=0;
+async function showReportPreview(error){
+  if(!$("dlg-report").open)return;
+  const seq=++reportSeq,full=$("report-full"),pre=$("report-text");
+  full.disabled=$("btn-report-copy").disabled=$("btn-report-save").disabled=true;
+  pre.textContent=t("Собираю…");
+  try{
+    const text=await call("problem_report",{error:error||null,detailed:full.checked});
+    if(seq!==reportSeq)return;
+    pre.textContent=text;
+    $("btn-report-copy").disabled=$("btn-report-save").disabled=false;
+  }catch(e){if(seq===reportSeq)pre.textContent=t("Отчёт не собрался: ")+e;}
+  finally{if(seq===reportSeq)full.disabled=false;}
+}
+$("dlg-report").addEventListener("close",()=>{
+  ++reportSeq;
+  $("report-full").checked=false;
+  $("report-text").textContent="";
+});
 $("btn-feedback-chat").onclick = () => call("feedback_open_chat").catch(() => {});
 $("btn-feedback-send").onclick = async () => {
   if ($("btn-feedback-send").disabled) return;
@@ -2566,10 +2585,10 @@ $("toast-report").onclick = () => {
   openReport(lastError);
 };
 $("btn-report-copy").onclick = async () => {
-  try { await call("problem_report_copy"); toast(t("Отчёт скопирован")); } catch {}
+  try { await call("problem_report_copy",{shown:$("report-text").textContent}); toast(t("Отчёт скопирован")); } catch {}
 };
 $("btn-report-save").onclick = async () => {
-  try { if (await call("problem_report_save")) toast(t("Отчёт сохранён")); } catch {}
+  try { if (await call("problem_report_save",{shown:$("report-text").textContent})) toast(t("Отчёт сохранён")); } catch {}
 };
 $("btn-report-close").onclick = () => $("dlg-report").close();
 
@@ -3335,7 +3354,7 @@ function renderHealth() {
   const list = V.health || [];
   const top = list[0];
   box.className = "health " + (top ? top.level : busy ? "hidden" : "ok");
-  $("health-text").textContent = top ? top.text + (list.length > 1 ? t(" (и ещё {n})", { n: list.length - 1 }) : "") : t("✓ Всё в порядке");
+  $("health-text").textContent = top ? top.text + (list.length > 1 ? t(" (и ещё {n})", { n: list.length - 1 }) : "") : t("Нет активных предупреждений");
   box.title = list.map((x) => x.text).join("\n");
   btn.classList.toggle("hidden", !top);
   if (top) { btn.textContent = top.button; btn.dataset.action = top.action; }

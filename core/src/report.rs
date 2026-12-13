@@ -556,6 +556,27 @@ fn hide_sites(line: &str, s: &Secrets) -> String {
 
 /// Собрать отчёт и вырезать секреты.
 pub fn build(i: &Input, s: &Secrets) -> String {
+    render(i, s, true)
+}
+
+/// Brief reports take only versions and a typed state, never free-form logs or routes.
+pub fn brief(i: &Input, mode: &'static str, connected: bool, kill: bool, limited: bool) -> String {
+    let flag = |on| if on { trs!("да") } else { trs!("нет") };
+    let safe = Input {
+        app_version: i.app_version.clone(),
+        windows: i.windows.clone(),
+        xray_version: if i.xray_version.starts_with("Xray ") && i.xray_version[5..].chars().all(|c| c.is_ascii_digit() || c=='.') {
+            i.xray_version.clone()
+        } else { "—".into() },
+        portable: i.portable, admin: i.admin, now: i.now,
+        state: vec![(trs!("Режим").into(),mode.into()),(trs!("Подключено").into(),flag(connected).into()),("Kill Switch".into(),flag(kill).into())],
+        error: limited.then(||trs!("Сервис замера ограничил запросы (HTTP 429). Повтори позже.").into()),
+        ..Default::default()
+    };
+    render(&safe, &Secrets::default(), false)
+}
+
+fn render(i: &Input, s: &Secrets, detailed: bool) -> String {
     let mut t = String::new();
     let line = |t: &mut String, k: &str, v: &str| {
         t.push_str(k);
@@ -579,6 +600,7 @@ pub fn build(i: &Input, s: &Secrets) -> String {
     for (k, v) in &i.state {
         line(&mut t, k, v);
     }
+    if !detailed { return t; }
     t.push_str(trs!("\n--- Маршруты ---\n"));
     if i.routes.is_empty() {
         t.push_str(trs!("(ничего своего)\n"));
@@ -658,6 +680,20 @@ mod tests {
             ..Default::default()
         };
         build(&input, &sec)
+    }
+
+    #[test]
+    fn brief_excludes_free_form_fields() {
+        let marker = "sensitive.example";
+        let input = Input {
+            xray_version: marker.into(),
+            log: vec![marker.into()], routes: vec![marker.into()],
+            state: vec![("test".into(), marker.into())],
+            error: Some(marker.into()), ..Default::default()
+        };
+        let report = brief(&input, "TUN", true, true, true);
+        assert!(report.contains("429") && report.contains("TUN"));
+        assert!(!report.contains(marker));
     }
 
     #[test]

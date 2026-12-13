@@ -78,6 +78,7 @@
       }
       return view;
     },
+    problem_report: ({detailed})=>detailed?"Preview · example.org · logs":"Preview · version only",
     get_view: () => view,
     preview_profile: ({profile})=>{
       beforePreview=view.settings;
@@ -178,6 +179,66 @@
       dialog()?.close();
       document.body.textContent="FAIL: "+e.message;
     }
+  });
+  // /?test=controls — only preview commands. No real settings, clipboard or messages.
+  if(q.get("test")==="controls")addEventListener("load",async()=>{
+    const wait=(n=65)=>new Promise(resolve=>setTimeout(resolve,n));
+    const byId=id=>document.getElementById(id);
+    const open=()=>document.querySelector("dialog[open]");
+    const errors=[];
+    let passed=0;
+    const check=(test,step)=>{if(test)passed++;else errors.push(step);};
+    addEventListener("error",event=>errors.push(event.message));
+    addEventListener("unhandledrejection",event=>errors.push(String(event.reason)));
+    Object.assign(answers,{
+      phone_routing:()=>({qr:null}),net_now:()=>({online:true,wifi:null}),list_processes:()=>[],
+      problem_report_copy:({shown})=>{check(shown===byId("report-text").textContent,"copy mismatch");},
+      problem_report_save:({shown})=>{check(shown===byId("report-text").textContent,"save mismatch");},
+      speed_test:()=>{throw Error("HTTP 429");},
+      check_ip:()=>({connected:true,tun:true,vpn:null,v6:{verdict:"no_ipv6"}}),
+      check_dns:()=>({leak:{servers:[]},verdict:{level:"warn",text:"DNS unavailable"},how:"example",service:"test"}),
+      feedback_send:()=>{throw Error("unexpected send");}
+    });
+    try {
+      await wait(350);
+      for(const tab of document.querySelectorAll("#tabs [data-page]")){
+        tab.click();await wait();
+        check(document.querySelector(".page.active")?.dataset.page===tab.dataset.page,tab.dataset.page);
+      }
+      const paths={help:"help",filters:"filter",sites:"sites",pick:"pick",sitesrv:"sitesrv",apps:"apps",rules:"rules",net:"net",wl:"wl","hyb-sites":"hyb",doh:"doh",diag:"diag",ip:"checks",speed:"checks",phone:"phone",report:"report",settings:"settings","vps-new":"vps","apps-traffic":"apps-traffic"};
+      for(const [id,target] of Object.entries(paths)){
+        const control=byId("btn-"+id);
+        const page=control.closest("section.page");
+        if(page)document.querySelector('#tabs [data-page="'+page.dataset.page+'"]')?.click();
+        control.click();await wait();
+        check(open()?.id==="dlg-"+target,id+"="+(open()?.id||"none"));
+        if(id==="speed")check(byId("st-meta").textContent.includes("429"),"rate limit");
+        if(id==="report"){
+          check(byId("report-text").textContent==="Preview · version only","brief");
+          byId("btn-report-copy").click();
+          byId("report-full").click();await wait();
+          check(byId("report-text").textContent.includes("example.org"),"details");
+          byId("btn-report-save").click();
+          byId("btn-report-close").click();await wait();
+          control.click();await wait();
+          check(!byId("report-full").checked&&!byId("report-text").textContent.includes("example.org"),"reset");
+        }
+        for(const d of document.querySelectorAll("dialog[open]")) d.close();
+        await wait();
+      }
+      for(const row of document.querySelectorAll(".wn-row")){
+        const [page,button]=row.dataset.go.split(":");
+        check(!!document.querySelector('#tabs [data-page="'+page+'"]')&&(!button||!!byId(button)),row.dataset.go);
+      }
+      document.querySelector('#tabs [data-page="home"]').click();
+      const toggle=byId("btn-connect");
+      toggle.click();await wait(4250);
+      check(view.connected,"connect");
+      toggle.click();await wait(250);
+      check(!view.connected,"disconnect");
+    } catch(e){errors.push(String(e));}
+    for(const d of document.querySelectorAll("dialog[open]")) d.close();
+    document.body.textContent=passed+" OK | "+(errors.join(" / ")||"PASS");
   });
   // Regression test: run serve.py and open /?test=profiles (default Russian UI).
   // Exercise the same controls and Tauri events as users, never call profiles() directly.

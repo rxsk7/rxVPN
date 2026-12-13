@@ -551,7 +551,7 @@ fn checks_live() {
     assert_eq!(leak.servers.len(), 10);
     assert!(leak.servers.iter().all(|d| d.country_code == "NL" && d.asn == "AS210644 Test"));
     assert_eq!(leak.seen_ip.as_ref().map(|d| d.ip.as_str()), Some("79.137.195.200"));
-    assert_eq!(checks::leak_verdict(&leak, true, false).level, "ok");
+    assert_eq!(checks::leak_verdict(&leak, true, false).level, "info");
     seen.lock().unwrap().clear();
 
     // ipleak сломан (вместо API — «страница») → запасной bash.ws.

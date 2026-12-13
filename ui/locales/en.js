@@ -1,6 +1,13 @@
 // Перевод окна. Ключ — русский текст из ui/index.html и t()/tk() в ui/*.js.
 // Проверка и заготовки: python3 scripts/i18n_ui.py [--add]
 window.RX_EN = {
+ "По умолчанию в отчёте только версии, режим и состояние подключения. Отправка сообщения не прикрепляет отчёт.": "The default report only includes versions, mode and connection status. Sending a message does not attach the report.",
+ "Включить подробности": "Include details",
+ "В подробном отчёте могут остаться домены, пути, IP, имена серверов и до 200 строк журнала. Проверь перед отправкой.": "The detailed report may include domains, paths, IPs, server names and up to 200 log lines. Review before sharing.",
+ "IPv6 не подтверждён. Отсутствие ответа не исключает утечку.": "IPv6 not confirmed. No response does not rule out a leak.",
+ "IPv6 при включённом TUN{seen}. Проверь адрес выхода.": "IPv6 with TUN enabled{seen}. Check the exit address.",
+ "Возможная утечка IPv6. Адрес {seen} совпадает с локальной сетью. Проверь маршруты.": "Potential IPv6 leak. Address {seen} matches a local network. Check your routes.",
+ "Нет активных предупреждений": "No active warnings",
  "Центр диагностики": "Diagnostics center",
  "Проверить подключение": "Check connection",
  "Запросы к ipify, Cloudflare, ipleak.net и bash.ws. Правила сайтов могут вывести запрос напрямую. В TUN проверяется системный DNS.": "Contacts ipify, Cloudflare, ipleak.net and bash.ws. Site rules may route requests directly. TUN checks system DNS.",
@@ -177,10 +184,7 @@ window.RX_EN = {
  "IP-адрес": "IP address",
  "IPIfNonMatch — по IP, если домен не подошёл": "IPIfNonMatch — by IP if no domain matched",
  "IPOnDemand — всегда узнавать IP": "IPOnDemand — always resolve the IP",
- "IPv6: УТЕЧКА — сайты видят твой настоящий адрес {seen}. Отключи IPv6 у сетевой карты (Свойства адаптера → снять «IP версии 6») и переподключись.": "IPv6: LEAK — sites see your real address {seen}. Disable IPv6 on the network adapter (Adapter properties → uncheck “Internet Protocol Version 6”) and reconnect.",
  "IPv6: есть ({seen}). Браузер идёт через прокси VPN, а программы без прокси — напрямую. Нужны все программы через VPN — режим «Все программы».": "IPv6: available ({seen}). The browser goes through the VPN proxy, but programs without a proxy go direct. To route the all apps through the VPN, use “All apps” mode.",
- "IPv6: идёт через VPN{seen}.": "IPv6: goes through the VPN{seen}.",
- "IPv6: не работает — утечки через него нет.": "IPv6: not working — no leak through it.",
  "Kill switch в режиме «Все программы»": "Kill switch in “All apps” mode",
  "Kill switch: интернет закрыт, пока VPN не вернётся": "Kill switch: the internet is closed until the VPN is back",
  "NL, DE или Нидерланды, Германия": "NL, DE or Netherlands, Germany",
@@ -608,7 +612,6 @@ window.RX_EN = {
  "Отправляю…": "Sending…",
  "Отчёт не собрался: ": "Report failed: ",
  "Отчёт скопирован": "Report copied",
- "Отчёт содержит версии, режим, маршруты, проверки и последние 200 строк журнала. Проверь его перед тем, как поделиться.": "The report includes versions, mode, routes, checks and the last 200 log lines. Review it before sharing.",
  "Отчёт сохранён": "Report saved",
  "Оформление": "Appearance",
  "Очистить": "Clear",
@@ -657,7 +660,6 @@ window.RX_EN = {
  "Подождите…": "Please wait…",
  "Подписка «{name}»": "Subscription “{name}”",
  "Подписок пока нет": "No subscriptions yet",
- "Подробности в логе": "Details in the log",
  "Подходят по всем сервисам": "Match all selected services",
  "Пока не включу": "Until I turn it on",
  "Пока нет правил. Начни с «+ Для сервиса…» или кнопки «Сервисы» у сервера.": "No rules yet. Start with “+ For a service…” or the “Services” button at a server.",
@@ -1120,6 +1122,5 @@ window.RX_EN = {
  "⏸ Пауза": "⏸ Pause",
  "⏸ Пауза на 15 минут": "⏸ Pause for 15 minutes",
  "● работает": "● running",
- "⚡ Авто": "⚡ Auto",
- "✓ Всё в порядке": "✓ Everything is OK"
+ "⚡ Авто": "⚡ Auto"
 };

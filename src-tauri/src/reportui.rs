@@ -100,6 +100,16 @@ fn routes(s: &Settings) -> Vec<String> {
     r
 }
 
+fn mode_name(zapret: bool, tun: bool, connected: bool, hybrid: bool, rules_only: bool) -> &'static str {
+    if connected && rules_only { trs!("VPN по правилам") }
+    else if connected && hybrid && tun { trs!("TUN и zapret") }
+    else if connected && hybrid { trs!("Прокси и zapret") }
+    else if connected && tun { trs!("Все программы (TUN)") }
+    else if connected { trs!("Браузер (системный прокси)") }
+    else if zapret { trs!("Без VPN (zapret)") }
+    else { trs!("Не подключено") }
+}
+
 /// Режим, подключение и прочее «как сейчас».
 fn state_lines(st: &AppState) -> Vec<(String, String)> {
     let connected = is_connected(st);
@@ -112,13 +122,7 @@ fn state_lines(st: &AppState) -> Vec<(String, String)> {
     let health: Vec<String> = view(st).health.into_iter().map(|i| i.text).collect();
     let d = dohui::doh_view(st); // до замка store: по одному замку за раз
     let s = st.store.lock().unwrap();
-    let mode = if s.settings.zapret {
-        trs!("Без VPN (zapret)")
-    } else if s.settings.tun {
-        trs!("Все программы (TUN)")
-    } else {
-        trs!("Браузер (системный прокси)")
-    };
+    let mode = mode_name(s.settings.zapret, tun, connected, hybrid, st.rules_only.load(Ordering::SeqCst));
     let server = |id: &str| s.servers.iter().find(|n| n.id == id).map(|n| n.summary()).unwrap_or_else(|| "?".into());
     let mut v = vec![
         (trs!("Режим").to_string(), mode.to_string()),
@@ -145,6 +149,8 @@ fn state_lines(st: &AppState) -> Vec<(String, String)> {
     v.push((trs!("DNS без подмены").into(), {
         if d.running {
             tr!("работает ({}): запросов {}, из кэша {}, сбоев {}{}", d.label, d.queries, d.cached, d.failed, if d.last_error.is_empty() { String::new() } else { tr!("; последняя ошибка: {}", d.last_error) })
+        } else if s.settings.doh_sys && connected {
+            trs!("При активном VPN отдельный системный DoH приостановлен").into()
         } else if s.settings.doh_sys {
             tr!("включён ({}), сейчас не работает", rxvpn_core::doh::provider_label(&s.settings.doh_provider, &s.settings.doh_url))
         } else {
@@ -152,13 +158,13 @@ fn state_lines(st: &AppState) -> Vec<(String, String)> {
         }
     }));
     v.push((trs!("Белые списки").into(), format!("{}{}", if s.settings.wl_auto { trs!("следить") } else { trs!("выкл") }, if st.wl_prev.lock().unwrap().is_some() { trs!(", сейчас переключены") } else { "" })));
-    v.push((trs!("Всё ли в порядке").into(), if health.is_empty() { trs!("да").into() } else { health.join("; ") }));
+    v.push((trs!("Всё ли в порядке").into(), if health.is_empty() { trs!("Нет активных предупреждений").into() } else { health.join("; ") }));
     v
 }
 
 /// Собрать отчёт. `error` — текст ошибки, если «Сообщить» нажали в окне ошибки.
 #[tauri::command]
-pub(crate) async fn problem_report(st: State<'_, AppState>, error: Option<String>) -> Res<String> {
+pub(crate) async fn problem_report(st: State<'_, AppState>, error: Option<String>, detailed: Option<bool>) -> Res<String> {
     let core = st.paths.core.clone();
     let xray_version = tauri::async_runtime::spawn_blocking(move || {
         if !runner::xray_path(&core).exists() {
@@ -172,6 +178,19 @@ pub(crate) async fn problem_report(st: State<'_, AppState>, error: Option<String
     .await
     .unwrap_or_default();
     let windows = tauri::async_runtime::spawn_blocking(winsys::windows_version).await.unwrap_or_default();
+    if !detailed.unwrap_or(false) {
+        let connected = is_connected(&st);
+        let hybrid = st.hybrid.lock().unwrap().is_some();
+        let zapret = st.store.lock().unwrap().settings.zapret;
+        let mode = mode_name(zapret, st.tun_active.load(Ordering::SeqCst), connected, hybrid, st.rules_only.load(Ordering::SeqCst));
+        let input = report::Input {
+            app_version: env!("CARGO_PKG_VERSION").into(), xray_version, windows,
+            admin: winsys::is_admin(), portable: st.paths.portable, now: now(), ..Default::default()
+        };
+        let text = report::brief(&input, mode, connected, kill_is_active(&st), error.as_deref().is_some_and(|e|e.contains("HTTP 429")));
+        *st.last_report.lock().unwrap() = Some(text.clone());
+        return Ok(text);
+    }
     let (secrets, routes_v) = {
         let s = st.store.lock().unwrap();
         (Secrets::from_store(&s), routes(&s.settings))
@@ -202,21 +221,21 @@ pub(crate) async fn problem_report(st: State<'_, AppState>, error: Option<String
     Ok(text)
 }
 
-fn last(st: &AppState) -> Res<String> {
-    st.last_report.lock().unwrap().clone().ok_or_else(|| trs!("Отчёт ещё не собран").into())
+fn last(st: &AppState, shown: &str) -> Res<String> {
+    st.last_report.lock().unwrap().clone().filter(|text| text==shown).ok_or_else(|| trs!("Отчёт ещё не собран").into())
 }
 
 /// Скопировать показанный отчёт.
 #[tauri::command]
-pub(crate) async fn problem_report_copy(st: State<'_, AppState>) -> Res<()> {
-    let text = last(&st)?;
+pub(crate) async fn problem_report_copy(st: State<'_, AppState>, shown: String) -> Res<()> {
+    let text = last(&st, &shown)?;
     arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).map_err(|e| tr!("буфер обмена: {e}"))
 }
 
 /// Сохранить показанный отчёт в файл (.txt, UTF-8 с BOM и CRLF — для Блокнота).
 #[tauri::command]
-pub(crate) async fn problem_report_save(app: AppHandle, st: State<'_, AppState>) -> Res<Option<String>> {
-    let text = last(&st)?;
+pub(crate) async fn problem_report_save(app: AppHandle, st: State<'_, AppState>, shown: String) -> Res<Option<String>> {
+    let text = last(&st, &shown)?;
     let name = format!("rxvpn-report-{}.txt", rxvpn_core::backup::date(now()));
     let Some(path) = pick_file(&app, trs!("Сохранить отчёт rxvpn"), (trs!("Текст"), &["txt"]), Some(name)).await? else {
         return Ok(None);
@@ -225,4 +244,14 @@ pub(crate) async fn problem_report_save(app: AppHandle, st: State<'_, AppState>)
     std::fs::write(&path, body).map_err(|e| tr!("не записался файл: {e}"))?;
     log(&app, trs!("отчёт о проблеме сохранён"));
     Ok(Some(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hybrid_reports_live_mode() {
+        assert_ne!(mode_name(true, true, true, true, false), mode_name(true, false, false, false, false));
+        assert_eq!(mode_name(true, true, true, true, true), trs!("VPN по правилам"));
+    }
 }

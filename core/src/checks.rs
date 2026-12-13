@@ -562,7 +562,7 @@ pub fn leak_verdict(leak: &DnsLeak, connected: bool, blocked_mode: bool) -> Verd
         return Verdict { level: "info", text: trs!("Без VPN твои DNS-запросы видят эти серверы").into() };
     }
     if ru.is_empty() {
-        return Verdict { level: "ok", text: trs!("Утечки нет: DNS-запросы видят только серверы за границей").into() };
+        return Verdict { level: "info", text: trs!("Сравни DNS с ожидаемыми серверами. Страна сама по себе не исключает утечку.").into() };
     }
     if blocked_mode {
         return Verdict {
@@ -573,7 +573,7 @@ pub fn leak_verdict(leak: &DnsLeak, connected: bool, blocked_mode: bool) -> Verd
     let who: Vec<String> = ru.iter().map(|d| format!("{} ({})", d.ip, d.asn)).collect();
     Verdict {
         level: "warn",
-        text: tr!("Утечка: DNS-запросы видит сервер в России — {}. Проверь «DNS через VPN» в настройках; в режиме «Прокси» программы без прокси резолвят через провайдера — для них включи TUN",
+        text: tr!("Обнаружены DNS в России — {}. Сверь их с настройками и правилами. Это не доказывает утечку.",
             who.join(", ")
         ),
     }
@@ -647,6 +647,14 @@ fn mbps(bytes: u64, secs: f64) -> f64 {
     }
 }
 
+fn speed_error(e: &reqwest::Error) -> String {
+    if e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) {
+        trs!("Сервис замера ограничил запросы (HTTP 429). Повтори позже.").into()
+    } else {
+        crate::net::explain(e)
+    }
+}
+
 /// Скорость скачивания и загрузки. `proxy` — через VPN, None — напрямую.
 pub async fn speedtest(
     proxy: Option<&str>,
@@ -659,21 +667,34 @@ pub async fn speedtest(
 
     // Сначала один короткий запрос: понять, жив ли основной адрес, и выбрать.
     let probe = urls.down.replace("{bytes}", "1000");
+    let limited = Arc::new(AtomicBool::new(false));
+    let mut fallback = false;
     let down_url = match c.get(&probe).send().await.and_then(|r| r.error_for_status()) {
         Ok(_) => urls.down.replace("{bytes}", &CHUNK.to_string()),
         Err(e) => match &urls.down_fallback {
-            Some(f) => f.clone(),
-            None => return Err(crate::net::explain(&e)),
+            Some(f) => {
+                limited.store(e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS), Ordering::Relaxed);
+                fallback = true;
+                f.clone()
+            }
+            None => return Err(speed_error(&e)),
         },
     };
 
-    let (down_bytes, down_secs) = run_streams(lim.streams, lim.down_secs, lim.down_max_bytes, "down", true, progress.clone(), {
+    let download = |down_url: String, streams| run_streams(streams, lim.down_secs, lim.down_max_bytes, "down", true, progress.clone(), {
+        let limited = limited.clone();
         let c = c.clone();
         move |m: Arc<Meter>| {
-            let (c, url) = (c.clone(), down_url.clone());
+            let (c, url, limited) = (c.clone(), down_url.clone(), limited.clone());
             async move {
                 while !m.stopped() {
-                    let mut r = c.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| crate::net::explain(&e))?;
+                    let mut r = c.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| {
+                        if e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) {
+                            limited.store(true, Ordering::Relaxed);
+                            m.stop.store(true, Ordering::Relaxed);
+                        }
+                        speed_error(&e)
+                    })?;
                     while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
                         m.add(chunk.len() as u64);
                         if m.stopped() {
@@ -684,8 +705,14 @@ pub async fn speedtest(
                 Ok(())
             }
         }
-    })
-    .await?;
+    });
+    let measured = download(down_url, if fallback { 1 } else { lim.streams }).await;
+    // A small request can succeed even when a large download is rate-limited.
+    // Retry once on the configured secondary host only if no data was measured.
+    let (down_bytes, down_secs) = match (&urls.down_fallback, measured) {
+        (Some(url), Err(_)) if !fallback && limited.load(Ordering::Relaxed) => download(url.clone(), 1).await?,
+        (_, result) => result?,
+    };
     if down_bytes == 0 {
         return Err(trs!("ничего не скачалось").into());
     }
@@ -697,6 +724,10 @@ pub async fn speedtest(
         up_bytes: 0,
         up_error: None,
     };
+    if limited.load(Ordering::Relaxed) {
+        res.up_error = Some(trs!("HTTP 429. Загрузка пропущена из-за лимита сервиса.").into());
+        return Ok(res);
+    }
     if let Some(up) = &urls.up {
         // Bytes клонируется без копирования — одно тело на все запросы.
         let body = bytes::Bytes::from(vec![0u8; UP_CHUNK]);
@@ -714,7 +745,12 @@ pub async fn speedtest(
                             .send()
                             .await
                             .and_then(|r| r.error_for_status())
-                            .map_err(|e| crate::net::explain(&e))?;
+                            .map_err(|e| {
+                                if e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) {
+                                    m.stop.store(true, Ordering::Relaxed);
+                                }
+                                speed_error(&e)
+                            })?;
                         m.add(UP_CHUNK as u64);
                     }
                     Ok(())
@@ -879,6 +915,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn speed_handles_limit_after_successful_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let status = if request.starts_with("GET /1000 ") || request.starts_with("GET /backup ") {
+                    "200 OK"
+                } else { "429 Too Many Requests" };
+                let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 4\r\n\r\ntest");
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let mut urls = SpeedUrls { down: format!("{base}/{{bytes}}"), down_fallback: None, up: Some(base.clone()) };
+        let lim = SpeedLimits { streams: 1, down_max_bytes: 4, ..SpeedLimits::default() };
+        assert!(speedtest(None, &urls, lim, |_| {}).await.unwrap_err().contains("429"));
+        urls.down_fallback = Some(format!("{base}/backup"));
+        let result = speedtest(None, &urls, lim, |_| {}).await.unwrap();
+        assert_eq!((result.down_bytes, result.up_bytes), (4, 0));
+        assert!(result.up_error.unwrap().contains("429"));
+        task.abort();
+    }
+
     #[test]
     fn ip_services_formats() {
         let ipapi = json!({"status":"success","country":"Нидерланды","countryCode":"NL","city":"Амстердам",
@@ -918,7 +982,7 @@ mod tests {
         assert_eq!(l.servers[1].country, "Германия");
         assert_eq!(l.seen_ip.as_ref().unwrap().ip, "79.137.195.200");
         assert_eq!(l.conclusion.as_deref(), Some("DNS is not leaking."));
-        assert_eq!(leak_verdict(&l, true, false).level, "ok");
+        assert_eq!(leak_verdict(&l, true, false).level, "info");
 
         let mut ru = l.clone();
         ru.servers.push(DnsServer { ip: "77.88.8.8".into(), country_code: "RU".into(), asn: "AS13238 Yandex".into(), ..Default::default() });

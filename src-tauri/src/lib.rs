@@ -289,7 +289,7 @@ fn shield(s: &Settings, connected: bool, tun: bool, rules_only: bool, kill_on: b
             RouteMode::Blocked => add("warn", trs!("Через VPN — только заблокированное"), trs!("Маршрут «Только блок.»: через VPN идут только сайты, заблокированные в РФ, — из любых программ. Всё остальное — напрямую, с твоим IP")),
         }
         if kill_on && s.zapret_hybrid {
-            add("ok", trs!("Kill switch включён"), trs!("Упадёт VPN — программы не выйдут в интернет напрямую. Сайты «мимо VPN» идут через zapret, как и раньше. Локальная сеть работает"));
+            add("ok", trs!("Kill switch включён"), trs!("Активна блокировка при обрыве. Доступность исключений zapret проверяй отдельно."));
         } else if kill_on {
             add("ok", trs!("Kill switch включён"), trs!("Упадёт VPN — программы не выйдут в интернет напрямую. Локальная сеть работает"));
         } else if s.kill_switch {
@@ -301,9 +301,9 @@ fn shield(s: &Settings, connected: bool, tun: bool, rules_only: bool, kill_on: b
         add("warn", trs!("Через VPN — только браузер"), trs!("Режим «Браузер»: через VPN идут программы, которые слушаются системного прокси Windows. Игры и остальные программы — напрямую. Всё целиком — режим «Все программы»"));
     }
     if dns_leak {
-        add("bad", trs!("DNS идёт мимо VPN"), trs!("Последняя проверка нашла утечку: провайдер видит имена сайтов. Открой «Мой IP и утечки»"));
+        add("warn", trs!("Проверь DNS"), trs!("Сверь DNS с ожидаемыми серверами и правилами."));
     } else if tun {
-        add("ok", trs!("DNS через VPN"), trs!("Имена сайтов узнаются внутри туннеля — провайдер их не видит"));
+        add("info", trs!("DNS в режиме TUN"), trs!("Фактические серверы DNS можно проверить в диагностике."));
     }
     if v6_off && s.dns_ipv6 {
         add("warn", trs!("IPv6 выключен: у провайдера его нет"), trs!("В настройках стоит «Разрешить IPv6», но у твоей сети нет IPv6-адреса. С ним программы рвали бы соединения, поэтому rxvpn выдаёт им только IPv4. Сними галку в настройках — и значок пропадёт"));
@@ -801,6 +801,7 @@ impl Drop for ProxyHold<'_> {
 /// `keep_proxy` — не трогать системный прокси (см. `ProxyHold`).
 fn stop_core_ex(st: &AppState, keep_proxy: bool) {
     st.gen.fetch_add(1, Ordering::SeqCst);
+    st.dns_leak.store(false, Ordering::SeqCst);
     let p = st.proc.lock().unwrap().take();
     if let Some(mut p) = p {
         p.stop();
@@ -940,6 +941,10 @@ fn kill_adopt(app: &AppHandle) {
 /// Зовётся после всего, что меняет kill switch, гибрид или winws.
 fn kill_reinject_sync(app: &AppHandle, st: &AppState) {
     // По одному замку за раз.
+    // The arch-v2 worker owns reinjection. Its client-side wf is always None.
+    if st.kill.lock().unwrap().is_none() {
+        return;
+    }
     let iface = st.hybrid.lock().unwrap().as_ref().and_then(|h| h.iface);
     let wf = st.zapret.lock().unwrap().as_ref().map(|z| z.wf.clone());
     let want = match (iface, wf) {
@@ -4962,6 +4967,7 @@ struct V6Report {
 
 #[tauri::command]
 async fn check_ip(st: State<'_, AppState>) -> Res<IpReport> {
+    let generation = st.gen.load(Ordering::SeqCst);
     let probe = probe_proxy(&st).map(|p| format!("socks5h://127.0.0.1:{p}"));
     let tun = probe.is_some() && st.tun_active.load(Ordering::SeqCst);
     let services: Vec<String> = checks::IP_SERVICES.iter().map(|u| svc(u)).collect();
@@ -4988,6 +4994,9 @@ async fn check_ip(st: State<'_, AppState>) -> Res<IpReport> {
     let (vpn, direct, seen) = tokio::join!(vpn, direct, checks::seen_ipv6(&v6_refs));
     let local = tauri::async_runtime::spawn_blocking(|| winsys::local_ipv6(rxvpn_core::xray::TUN_NAME)).await.unwrap_or_default();
     let v6 = V6Report { seen: seen.map(|ip| ip.to_string()), verdict: checks::ipv6_verdict(seen, &local, tun) };
+    if st.gen.load(Ordering::SeqCst) != generation {
+        return Err(trs!("Подключение изменилось во время проверки серверов. Повтори проверку.").into());
+    }
     let side_text = |s: &Option<IpSide>| match s {
         None => "—".to_string(),
         Some(IpSide { info: Some(i), .. }) => format!("{} {} ({}, {})", i.ip, i.country_code, i.city, i.isp),
@@ -5014,6 +5023,7 @@ struct DnsReport {
 
 #[tauri::command]
 async fn check_dns(app: AppHandle, st: State<'_, AppState>) -> Res<DnsReport> {
+    let generation = st.gen.load(Ordering::SeqCst);
     let probe = probe_proxy(&st).map(|p| format!("socks5h://127.0.0.1:{p}"));
     let tun = probe.is_some() && st.tun_active.load(Ordering::SeqCst);
     let (http_port, blocked) = {
@@ -5047,6 +5057,9 @@ async fn check_dns(app: AppHandle, st: State<'_, AppState>) -> Res<DnsReport> {
             return Err(e);
         }
     };
+    if st.gen.load(Ordering::SeqCst) != generation {
+        return Err(trs!("Подключение изменилось во время проверки серверов. Повтори проверку.").into());
+    }
     let verdict = checks::leak_verdict(&leak, probe.is_some(), blocked);
     st.dns_leak.store(probe.is_some() && verdict.level == "warn" && !leak.servers.is_empty(), Ordering::SeqCst);
     log(&app, tr!("проверка DNS ({how}, {service}): {}", verdict.text));
