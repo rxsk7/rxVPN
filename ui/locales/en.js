@@ -1,6 +1,23 @@
 // Перевод окна. Ключ — русский текст из ui/index.html и t()/tk() в ui/*.js.
 // Проверка и заготовки: python3 scripts/i18n_ui.py [--add]
 window.RX_EN = {
+ "Проверяю выход…": "Checking exit…",
+ "Выход не определён": "Exit unavailable",
+ "Страна и IP": "Country and IP",
+ "Выход VPN": "VPN exit",
+ "Авто": "Auto",
+ "Не менять страну автоматически": "Keep the same country in Auto",
+ "Сервер не прошёл первую проверку": "Server failed its first check",
+ "Сервер перестал отвечать": "Server stopped responding",
+ "Запасной сервер снова доступен": "Backup server is available again",
+ "Повторный выбор при подключении": "Reselected on connection",
+ "В этом сеансе переключений ещё не было": "No switches this session",
+ "Страна выхода отличается от выбранной. Проверь подключение вручную.": "Exit country differs from your selection. Check your connection manually.",
+ "Проверка основного выхода через VPN обращается к ipwho.is или ipinfo.io. Сервис видит выходной IP.": "The main exit check contacts ipwho.is or ipinfo.io via VPN. The service sees your exit IP.",
+ "Проверять каждые 2 минуты и уведомлять о смене IP": "Check every 2 minutes and notify when IP changes",
+ "Авто выбирает только проверенные серверы этой страны. Чтобы добавить сервер, подключись вручную и проверь IP. Для полного обновления списка переподключись.": "Auto only uses verified servers in this country. To add one, connect manually and check its IP. Reconnect to refresh the full list.",
+ "Ручной выбор и маршруты сайтов остаются отдельными. Страна у провайдера может измениться. Автопереход на сервер белых списков при ограничении отключён.": "Manual selection and site routes are separate. The provider may change countries. Automatic whitelist fallback is disabled while locked.",
+ "Переключения за сеанс": "Switches this session",
  " (и ещё {n})": " (and {n} more)",
  " (мимо текущего VPN)": " (bypassing the current VPN)",
  " (с учётом фильтров)": " (filters applied)",

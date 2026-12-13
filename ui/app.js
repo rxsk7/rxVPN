@@ -3616,7 +3616,63 @@ async function previewProfile(before,next){
   tick();
 }
 
+function renderExit() {
+  const x = V.exit || {history: []};
+  const summary = x.observed ? x.observed[1]+" · "+x.observed[0]
+    : x.busy ? t("Проверяю выход…") : x.failed ? t("Выход не определён") : t("Страна и IP");
+  const button = $("exit-card");
+  button.replaceChildren(el("strong","",t("Выход VPN")+"  ›"), el("span","",summary));
+  if (x.locked) button.append(el("small","",t("Авто")+" · "+x.locked));
+  const d = $("exit-dialog");
+  if (!d) return;
+  const time = stamp => new Date(stamp*1000).toLocaleTimeString();
+  d.querySelector(".exit-info").textContent = summary+(x.observed ? "  ·  "+time(x.checked) : "");
+  const watch = d.querySelector(".exit-watch"), lock = d.querySelector(".exit-lock");
+  watch.setAttribute("aria-pressed",String(!!x.watch));
+  lock.setAttribute("aria-pressed",String(!!x.locked));
+  lock.textContent = t("Не менять страну автоматически")+(x.locked ? " · "+x.locked+" ("+x.count+")" : "");
+  lock.disabled = !x.locked && (!x.observed || x.busy);
+  d.querySelector(".exit-refresh").disabled = !V.connected || x.busy;
+  d.querySelector(".exit-warning").hidden = !(x.locked && x.observed && x.locked!==x.observed[1]);
+  const reasons = {initial:t("Сервер не прошёл первую проверку"), failure:t("Сервер перестал отвечать"),
+    recovery:t("Запасной сервер снова доступен"), restart:t("Повторный выбор при подключении")};
+  const list = d.querySelector(".exit-list");
+  list.replaceChildren();
+  if (!x.history.length) list.append(el("p","",t("В этом сеансе переключений ещё не было")));
+  for (const e of x.history) {
+    const row = el("div");
+    row.append(el("strong","",e.from+" → "+e.to), el("p","",time(e.at)+" · "+reasons[e.reason]));
+    list.append(row);
+  }
+}
+$("exit-card").onclick = () => {
+  const d = dashPanel(t("Выход VPN"));
+  d.id = "exit-dialog";
+  function action(cls,label,command) {
+    const b = el("button",cls,label);
+    b.onclick = async () => {
+      if (d.dataset.pending) return;
+      d.dataset.pending = "1";
+      try { await call("exit_action",{action:command()}); }
+      catch { /* call displays the error */ }
+      finally { delete d.dataset.pending; await refresh(); }
+    };
+    return b;
+  }
+  d.append(el("strong","exit-info"),
+    el("p","exit-warning",t("Страна выхода отличается от выбранной. Проверь подключение вручную.")),
+    el("p","",t("Проверка основного выхода через VPN обращается к ipwho.is или ipinfo.io. Сервис видит выходной IP.")),
+    action("exit-refresh",t("Проверить сейчас"),()=>"refresh"),
+    action("exit-watch",t("Проверять каждые 2 минуты и уведомлять о смене IP"),()=>V.exit.watch?"stop":"watch"),
+    action("exit-lock","",()=>V.exit.locked?"unlock":"lock"),
+    el("p","",t("Авто выбирает только проверенные серверы этой страны. Чтобы добавить сервер, подключись вручную и проверь IP. Для полного обновления списка переподключись.")),
+    el("p","",t("Ручной выбор и маршруты сайтов остаются отдельными. Страна у провайдера может измениться. Автопереход на сервер белых списков при ограничении отключён.")),
+    el("h3","",t("Переключения за сеанс")),el("div","exit-list"));
+  renderExit();
+};
+
 function dashboardRender(ss) {
+  renderExit();
   $("connect-caption").textContent=$("btn-connect").getAttribute("aria-label");
   for(const b of document.querySelectorAll(".side button")){
     b.title=b.querySelector("span")?.textContent||b.title;

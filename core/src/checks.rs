@@ -126,9 +126,23 @@ pub fn parse_ip_info(v: &Value) -> Option<IpInfo> {
 /// Внешний IP: `proxy` — "socks5h://127.0.0.1:порт" (через VPN) или None (напрямую).
 pub async fn my_ip(proxy: Option<&str>, services: &[&str]) -> Result<IpInfo, String> {
     let c = client(proxy, Duration::from_secs(8))?;
+    query_ip(c, services, proxy.is_some()).await
+}
+
+/// Probe the main tunnel only. No direct fallback, plain HTTP or redirects.
+pub async fn tunnel_exit(port: u16) -> Result<IpInfo, String> {
+    let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+    let c = reqwest::Client::builder().proxy(proxy).https_only(true)
+        .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8))
+        .build().map_err(|e| e.to_string())?;
+    query_ip(c, &IP_SERVICES[..2], true).await
+}
+
+async fn query_ip(c: reqwest::Client, services: &[&str], proxied: bool) -> Result<IpInfo, String> {
     let mut answered = false;
     for url in services {
         if let Ok(r) = c.get(*url).header("User-Agent", "curl/8").send().await {
+            if !r.status().is_success() { continue; }
             answered = true;
             let body = crate::net::read_capped(r, SMALL).await.unwrap_or_default();
             if let Some(i) = serde_json::from_slice::<Value>(&body).ok().as_ref().and_then(parse_ip_info) {
@@ -138,7 +152,7 @@ pub async fn my_ip(proxy: Option<&str>, services: &[&str]) -> Result<IpInfo, Str
     }
     Err(if answered {
         trs!("сервисы ответили что-то непонятное").into()
-    } else if proxy.is_some() {
+    } else if proxied {
         trs!("ни один сервис не ответил через VPN").into()
     } else {
         trs!("ни один сервис не ответил — нет интернета?").into()

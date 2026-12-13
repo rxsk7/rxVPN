@@ -131,6 +131,11 @@ fn plural_days(n: i64) -> &'static str {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Store {
+    #[serde(default)]
+    pub watch_exit: bool,
+    // Last verified node IDs for the pinned country. No IP addresses on disk.
+    #[serde(default)]
+    pub exit_lock: Option<(String, Vec<String>)>,
     #[serde(skip)]
     pub pending_profile: Option<PendingProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

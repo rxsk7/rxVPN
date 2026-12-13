@@ -1,4 +1,11 @@
 {
+ "Выходной IP изменился": "Exit IP changed",
+ "Проверь основной выход VPN в окне rxVPN": "Check the main VPN exit in rxVPN",
+ "Сначала подключись к VPN": "Connect to the VPN first",
+ "Выбор сервера изменился": "Server selection changed",
+ "Сначала обнови IP выхода": "Refresh the exit IP first",
+ "Не удалось сохранить настройки выхода": "Could not save exit settings",
+ "Нет проверенных серверов выбранной страны. Проверь сервер вручную или сними ограничение.": "No verified servers in the selected country. Check a server manually or remove the restriction.",
  "\n\nПроверь, это точно твоё:\n{}": "\n\nCheck that this is really yours:\n{}",
  "\n--- Лог (последние {} строк) ---\n": "\n--- Log (last {} lines) ---\n",
  "\n--- Маршруты ---\n": "\n--- Routes ---\n",

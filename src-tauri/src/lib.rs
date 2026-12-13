@@ -2,6 +2,7 @@
 //! автозапуск, монитор (скорость, проверка связи, «Авто») и уведомления.
 
 mod dashboard;
+mod exits;
 mod dohui;
 mod notify;
 mod pauseui;
@@ -146,6 +147,7 @@ struct AppState {
     /// «Авто» между перезапусками: какой сервер выбран (id) — его и берём
     /// при следующем запуске; с каких ушли из-за сбоя (id → unix-время);
     /// «ничего не отвечает» уже сказали (чтобы не повторять).
+    exits: Mutex<exits::Tracker>,
     auto_prefer: Mutex<Option<String>>,
     auto_bad: Mutex<HashMap<String, i64>>,
     auto_down: AtomicBool,
@@ -343,6 +345,7 @@ fn tg_view(st: &AppState) -> TgView {
 
 #[derive(Serialize)]
 struct View {
+    exit: exits::Snapshot,
     favorites: Vec<(String, String)>,
     sub_changes: HashMap<String, Vec<rxvpn_core::store::SubscriptionChange>>,
     undo_sub: Option<String>,
@@ -661,6 +664,7 @@ fn view(st: &AppState) -> View {
     let dns_leak = st.dns_leak.load(Ordering::SeqCst);
     let paused = pauseui::current(st);
     View {
+        exit: exits::snapshot(st, &s, connected),
         favorites: s.favorites.clone(),
         sub_changes: s.sub_changes.clone(),
         undo_sub: s.previous_sub.as_ref().map(|p| p.id.clone()),
@@ -1073,6 +1077,11 @@ async fn start_core_blocking(app: &AppHandle, allow_tun: bool) -> Res<()> {
 
 /// Возвращает план гибрида. При подборе v2 не включает прямые маршруты.
 fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridStart) -> Res<Option<zapret::Hybrid>> {
+    start_with_switch(app, st, allow_tun, how, None)
+}
+
+fn start_with_switch(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridStart,
+                     switch: Option<(u64, String, &'static str)>) -> Res<Option<zapret::Hybrid>> {
     // По одному: «Авто», смена сервера и подбор могут перезапускать VPN одновременно,
     // и один запуск убил бы ядро другого. Внутри никто сюда снова не заходит.
     let _one = st.core_op.lock().unwrap_or_else(|e| e.into_inner());
@@ -1081,7 +1090,14 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         let s = st.store.lock().unwrap();
         // «Авто» — только из видимых: фильтры подписок, без мёртвых и дублей.
         let nodes: Vec<Node> = if s.is_auto() {
-            filter::visible(&s, |id| dead.contains(id))
+            let mut candidates = filter::visible(&s, |id| dead.contains(id));
+            if s.exit_lock.is_some() {
+                candidates.retain(|n| exits::allowed(&s, &n.id));
+                if candidates.is_empty() {
+                    return Err(trs!("Нет проверенных серверов выбранной страны. Проверь сервер вручную или сними ограничение.").into());
+                }
+            }
+            candidates
         } else {
             s.selected_node().cloned().into_iter().collect()
         };
@@ -1096,6 +1112,12 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         }
         (s.is_auto(), nodes, s.settings.clone(), site_nodes, !s.servers.is_empty())
     };
+    if let Some((generation, id, _)) = &switch {
+        if !want_auto || *generation != st.gen.load(Ordering::SeqCst) || !nodes.iter().any(|n| n.id == *id) {
+            return Err(trs!("Выбор сервера изменился").into());
+        }
+        *st.auto_prefer.lock().unwrap() = Some(id.clone());
+    }
     if nodes.is_empty() {
         return Err(match (want_auto, any_servers) {
             (true, true) => trs!("Фильтр скрыл все сервера — поправь «Фильтр» у подписки"),
@@ -1420,6 +1442,7 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         return Err(trs!("Ядро упало сразу после запуска — смотри лог").into());
     }
 
+    exits::started(app, st, &info, want_auto, switch.map(|(_, _, reason)| reason));
     spawn_monitor(app.clone(), info.clone());
     if settings.tun && settings.kill_switch && !ARCH_V2 {
         kill_arm(app, st, my_gen);
@@ -1447,10 +1470,14 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
 /// Лучшая живая замена (правила — в `net::pick_alive_by`): среди живых — по
 /// надёжности за неделю, задержке и скорости (`stats::auto_key`).
 fn best_alive(st: &AppState, v: &net::Vars, info: &RunInfo, bad: &HashMap<String, i64>, exclude: Option<&str>) -> Option<String> {
-    let priority = st.store.lock().unwrap().settings.auto_priority.clone();
+    let (priority, eligible) = {
+        let s = st.store.lock().unwrap();
+        (s.settings.auto_priority.clone(), info.nodes.iter().filter(|(_, id, _)| exits::allowed(&s, id))
+            .map(|(tag, ..)| tag.as_str()).collect::<Vec<_>>())
+    };
     let stats = st.stats.lock().unwrap();
     let now = unix_now();
-    net::pick_alive_by(&v.observatory, info.nodes.iter().map(|(t, ..)| t.as_str()), bad, exclude, |tag, delay| match info.id_of(tag) {
+    net::pick_alive_by(&v.observatory, eligible.into_iter(), bad, exclude, |tag, delay| match info.id_of(tag) {
         Some(id) => stats.rank(&id, now, delay, &priority),
         None => rxvpn_core::stats::auto_key(delay, None, None),
     })
@@ -1490,19 +1517,19 @@ fn mark_bad(st: &AppState, info: &RunInfo, tag: &str) {
 /// «Авто»: перейти на другой сервер — перезапуском Xray с ним в роли выбранного
 /// (около секунды; соединения через упавший сервер и так оборваны).
 /// `from` — с какого ушли из-за сбоя (для уведомления), None — тихо.
-async fn switch_to(app: &AppHandle, info: &RunInfo, tag: &str, from: Option<&str>) {
+async fn switch_to(app: &AppHandle, info: &RunInfo, tag: &str, from: Option<&str>, reason: &'static str) {
     let st = app.state::<AppState>();
     if st.gen.load(Ordering::SeqCst) != info.gen {
         return; // пока решали — отключились или переподключились
     }
     let Some(id) = info.id_of(tag) else { return };
-    *st.auto_prefer.lock().unwrap() = Some(id);
+    let generation = info.gen;
     let (name, old) = (info.name_of(tag), from.map(|f| info.name_of(f)));
     let allow_tun = st.tun_active.load(Ordering::SeqCst);
     let app2 = app.clone();
     let r = tauri::async_runtime::spawn_blocking(move || {
         let st = app2.state::<AppState>();
-        start_core(&app2, st.inner(), allow_tun)
+        start_with_switch(&app2, st.inner(), allow_tun, HybridStart::Auto, Some((generation, id, reason))).map(|_| ())
     })
     .await
     .map_err(|e| e.to_string())
@@ -1618,7 +1645,7 @@ fn spawn_monitor(app: AppHandle, info: RunInfo) {
                     if !o.alive {
                         if let Some(best) = best_alive(&st, &v, &info, &bad_tags(&st, &info), Some(&active)) {
                             mark_bad(&st, &info, &active);
-                            switch_to(&app, &info, &best, None).await;
+                            switch_to(&app, &info, &best, None, "initial").await;
                             break;
                         }
                     }
@@ -1684,7 +1711,7 @@ fn spawn_monitor(app: AppHandle, info: RunInfo) {
                             // Уведомляем только о первом переключении; если связи
                             // нет вообще — одно «ничего не отвечает», а не пачка.
                             let from = (!down).then_some(active.as_str());
-                            switch_to(&app, &info, &best, from).await;
+                            switch_to(&app, &info, &best, from, if down { "recovery" } else { "failure" }).await;
                             break;
                         } else if !down {
                             mark_bad(&st, &info, &active);
@@ -1755,7 +1782,7 @@ async fn wl_react(app: &AppHandle, info: &RunInfo) {
     let st = app.state::<AppState>();
     let (target, prev) = {
         let s = st.store.lock().unwrap();
-        if !s.settings.wl_auto {
+        if !s.settings.wl_auto || s.exit_lock.is_some() {
             return;
         }
         let t = wl_node(&s);
@@ -1794,7 +1821,7 @@ async fn wl_react(app: &AppHandle, info: &RunInfo) {
         // Пока проверяли, человек мог отключиться или выбрать другой сервер.
         let conn = is_connected(&st);
         let mut s = st.store.lock().unwrap();
-        if st.gen.load(Ordering::SeqCst) != info.gen || !conn || s.selected.as_deref() != Some(prev.as_str()) {
+        if s.exit_lock.is_some() || st.gen.load(Ordering::SeqCst) != info.gen || !conn || s.selected.as_deref() != Some(prev.as_str()) {
             return;
         }
         *st.wl_prev.lock().unwrap() = Some(prev.clone());
@@ -6193,6 +6220,7 @@ pub fn run() {
         speed_all_cancel: Arc::new(AtomicBool::new(false)),
         lists_busy: AtomicBool::new(false),
         speed_busy: AtomicBool::new(false),
+        exits: Mutex::default(),
         auto_prefer: Mutex::new(None),
         auto_bad: Mutex::new(HashMap::new()),
         auto_down: AtomicBool::new(false),
@@ -6473,6 +6501,7 @@ pub fn run() {
             export_backup,
             import_backup,
             import_v2rayn,
+            exits::exit_action,
             check_ip,
             check_dns,
             speed_test,
