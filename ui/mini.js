@@ -87,6 +87,12 @@ function render() {
   else sub = V.servers.length || V.settings.zapret ? t("Нажми кнопку, чтобы подключиться") : t("Добавь сервер в большом окне");
   $("m-sub").textContent = !V.kill_on && !V.proxy_blocked && connectionError || sub;
   $("m-sub").title = connectionError;
+  if (V.screen_privacy) {
+    $("m-name").textContent = t("Режим приватности");
+    $("m-meta").textContent = "";
+    $("m-sub").textContent = "";
+    $("m-sub").title = "";
+  }
   $("m-speed").classList.toggle("idle", !V.connected);
   renderSpeed();
   $("m-pause").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));

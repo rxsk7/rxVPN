@@ -131,6 +131,9 @@ fn plural_days(n: i64) -> &'static str {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Store {
+    /// Missing = inherit global interval. Zero = manual only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sub_intervals: HashMap<String, u32>,
     #[serde(default)]
     pub watch_exit: bool,
     // Last verified node IDs for the pinned country. No IP addresses on disk.
@@ -647,7 +650,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn sub_due(&self, sub: &Subscription, timestamp: i64) -> bool {
+        let hours = self.sub_intervals.get(&sub.id).copied().unwrap_or(self.settings.sub_update_hours);
+        hours > 0 && !sub.needs_http_consent()
+            && sub.updated_at.is_none_or(|t| timestamp.saturating_sub(t) >= i64::from(hours) * 3600)
+    }
+
     pub fn remove_subscription(&mut self, sub_id: &str) {
+        self.sub_intervals.remove(sub_id);
         self.sub_changes.remove(sub_id);
         if self.previous_sub.as_ref().is_some_and(|p| p.id == sub_id) { self.previous_sub = None; }
         self.favorites.retain(|(_, sub)| sub != sub_id);
@@ -1108,6 +1118,26 @@ mod tests {
         assert_eq!(r.updated, 1);
         assert_eq!(s.servers.len(), 1);
         assert_eq!(s.servers[0].name, "renamed");
+    }
+
+    #[test]
+    fn individual_subscription_schedules() {
+        let mut s = Store::default();
+        let id = s.add_subscription("a", "https://example.org/a");
+        s.settings.sub_update_hours = 0;
+        s.subscriptions[0].updated_at = Some(100);
+        assert!(!s.sub_due(&s.subscriptions[0], 5000));
+        s.sub_intervals.insert(id.clone(), 1);
+        assert!(!s.sub_due(&s.subscriptions[0], 3699));
+        assert!(s.sub_due(&s.subscriptions[0], 3700));
+        s.settings.sub_update_hours = 1;
+        s.sub_intervals.insert(id.clone(), 0);
+        assert!(!s.sub_due(&s.subscriptions[0], 5000));
+        s.sub_intervals.remove(&id);
+        assert!(s.sub_due(&s.subscriptions[0], 5000));
+        s.sub_intervals.insert(id.clone(), 1);
+        s.remove_subscription(&id);
+        assert!(!s.sub_intervals.contains_key(&id));
     }
 
     #[test]

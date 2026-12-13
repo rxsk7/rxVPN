@@ -3,6 +3,7 @@
 
 mod dashboard;
 mod exits;
+mod monitor;
 mod dohui;
 mod notify;
 mod pauseui;
@@ -167,6 +168,7 @@ struct AppState {
     tg: tokio::sync::Mutex<Option<tgproxy::Running>>,
     tg_info: Mutex<Option<(Arc<tgproxy::Stats>, u16)>>,
     /// Идёт «Почему не открывается сайт».
+    screen_privacy: AtomicBool,
     diag_busy: AtomicBool,
     /// Идёт проверка сервисов через сервер.
     svc_busy: AtomicBool,
@@ -354,6 +356,9 @@ struct View {
     list_filter: filter::ListFilter,
     /// Язык, на котором сейчас говорит программа ("ru"/"en"); выбор пользователя — settings.lang.
     lang: &'static str,
+    screen_privacy: bool,
+    connection_gen: u64,
+    sub_intervals: HashMap<String, u32>,
     subscriptions: Vec<Subscription>,
     settings: Settings,
     selected: Option<String>,
@@ -450,6 +455,10 @@ fn notify(app: &AppHandle, title: impl AsRef<str>, body: impl AsRef<str>) {
     log(app, format!("{title}: {body}"));
     let on = app.state::<AppState>().store.lock().unwrap().settings.notifications;
     if on {
+        if app.state::<AppState>().screen_privacy.load(Ordering::SeqCst) {
+            notify::show("rxVPN", trs!("Новое уведомление в rxVPN"));
+            return;
+        }
         notify::show(title, body);
     }
 }
@@ -687,6 +696,9 @@ fn view(st: &AppState) -> View {
             .collect(),
         list_filter: s.list_filter,
         lang: rxvpn_core::i18n::lang().code(),
+        screen_privacy: st.screen_privacy.load(Ordering::SeqCst),
+        connection_gen: st.gen.load(Ordering::SeqCst),
+        sub_intervals: s.sub_intervals.clone(),
         subscriptions: s.subscriptions.clone(),
         settings: s.settings.clone(),
         selected: s.selected.clone(),
@@ -1688,9 +1700,11 @@ fn spawn_monitor(app: AppHandle, info: RunInfo) {
                 Err(e) => {
                     fails += 1;
                     st.ping.store(0, Ordering::SeqCst);
-                    if !info.auto && fails == 2 {
+                    if fails == 2 {
                         if let Some(id) = info.id_of(&active) {
-                            stat(&st, &id, None);
+                            st.stats.lock().unwrap().record_drop(&id, unix_now());
+                            st.stats_dirty.store(true, Ordering::SeqCst);
+                            if !info.auto { stat(&st, &id, None); }
                         }
                     }
                     // Пока всё лежит — проверяем реже, не долбим сеть каждые 4 с.
@@ -3575,6 +3589,11 @@ fn menu_text(s: &str) -> String {
 fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let st = app.state::<AppState>();
     let connected = is_connected(&st);
+    if st.screen_privacy.load(Ordering::SeqCst) {
+        let show = MenuItem::with_id(app, "show", trs!("Открыть rxvpn"), true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", trs!("Выход"), true, None::<&str>)?;
+        return Menu::with_items(app, &[&show, &quit]);
+    }
     let servers = visible_servers(&st); // как в окне: без скрытых фильтрами
     let (subs, selected, settings, favorites) = {
         let s = st.store.lock().unwrap();
@@ -3897,6 +3916,7 @@ fn refresh_tray(app: &AppHandle) {
             (true, Some(n), _) => tr!("rxvpn — подключено: {n}"),
             _ => trs!("rxvpn — отключено").to_string(),
         };
+        let tip = if st.screen_privacy.load(Ordering::SeqCst) { "rxVPN".to_string() } else { tip };
         let _ = tray.set_tooltip(Some(tip));
     }
 }
@@ -5865,24 +5885,20 @@ fn spawn_sub_updater(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         // Дать подключиться при старте: подписки тогда скачаются через VPN.
         tokio::time::sleep(Duration::from_secs(20)).await;
-        warn_sub_usage(&app);
         loop {
+            warn_sub_usage(&app);
             let due: Vec<String> = {
                 let st = app.state::<AppState>();
                 let s = st.store.lock().unwrap();
-                let hours = s.settings.sub_update_hours as i64;
-                if hours == 0 {
-                    Vec::new()
-                } else {
-                    s.subscriptions
-                        .iter()
-                        .filter(|x| !x.needs_http_consent() && x.updated_at.is_none_or(|t| now() - t >= hours * 3600))
-                        .map(|x| x.id.clone())
-                        .collect()
-                }
+                s.subscriptions.iter().filter(|x| s.sub_due(x, now())).map(|x| x.id.clone()).collect()
             };
             for id in due {
                 let st = app.state::<AppState>();
+                let still_due = {
+                    let s = st.store.lock().unwrap();
+                    s.subscriptions.iter().any(|x| x.id == id && s.sub_due(x, now()))
+                };
+                if !still_due { continue; }
                 let r = refresh_sub(&app, st.inner(), &id).await;
                 for e in &r.errors {
                     log(&app, tr!("автообновление: {e}"));
@@ -6244,6 +6260,7 @@ pub fn run() {
         hybrid: Mutex::new(None),
         tg: tokio::sync::Mutex::new(None),
         tg_info: Mutex::new(None),
+        screen_privacy: AtomicBool::new(false),
         diag_busy: AtomicBool::new(false),
         svc_busy: AtomicBool::new(false),
         svc_scan_stop: Mutex::new(None),
@@ -6524,6 +6541,9 @@ pub fn run() {
             dashboard::preview_profile,
             dashboard::finish_profile,
             dashboard::toggle_favorite,
+            monitor::set_screen_privacy,
+            monitor::set_sub_hours,
+            monitor::connection_report,
             dashboard::quality_history,
             dashboard::undo_subscription,
             dashboard::pin_mini,

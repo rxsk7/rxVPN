@@ -28,6 +28,11 @@ pub struct Bucket {
     pub sp: u32,
     #[serde(default, skip_serializing_if = "is_zero16")]
     pub sn: u16,
+    /// Episodes of two consecutive failed active tunnel probes.
+    #[serde(default, skip_serializing_if = "is_zero16")]
+    pub drops: u16,
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub last_drop: u32,
 }
 
 fn is_zero32(v: &u32) -> bool {
@@ -114,20 +119,7 @@ impl Stats {
 
     /// Результат одной проверки: `ms` — задержка, None — не ответил.
     pub fn record(&mut self, id: &str, now: i64, ms: Option<u64>) {
-        if id.is_empty() || id.len() > 128 || (!self.nodes.contains_key(id) && self.nodes.len() >= MAX_NODES) {
-            return;
-        }
-        let h = hour(now);
-        let v = self.nodes.entry(id.to_string()).or_default();
-        let i = match v.iter().position(|b| b.h == h) {
-            Some(i) => i,
-            None => {
-                v.push(Bucket { h, ..Default::default() });
-                v.sort_by_key(|b| b.h);
-                v.iter().position(|b| b.h == h).unwrap()
-            }
-        };
-        let b = &mut v[i];
+        let Some(b) = self.bucket(id, now) else { return };
         match ms {
             Some(ms) => {
                 b.ok = b.ok.saturating_add(1);
@@ -145,11 +137,29 @@ impl Stats {
                 *t = (*t).max(now);
             }
         }
-        let v = self.nodes.get_mut(id).unwrap();
-        // Окно — 7 дней от самого свежего часа.
-        let newest = v.last().map_or(h, |b| b.h);
-        let old = newest.saturating_sub(DAYS * 24);
-        v.retain(|b| b.h > old);
+    }
+
+    fn bucket(&mut self, id: &str, now: i64) -> Option<&mut Bucket> {
+        if id.is_empty() || id.len() > 128 || (!self.nodes.contains_key(id) && self.nodes.len() >= MAX_NODES) {
+            return None;
+        }
+        let h = hour(now);
+        let v = self.nodes.entry(id.to_string()).or_default();
+        let newest = v.last().map_or(h, |b| b.h.max(h));
+        if newest - h >= DAYS * 24 { return None; }
+        v.retain(|b| newest.saturating_sub(b.h) < DAYS * 24);
+        let index = v.binary_search_by_key(&h, |b| b.h).unwrap_or_else(|i| {
+            v.insert(i, Bucket { h, ..Default::default() });
+            i
+        });
+        v.get_mut(index)
+    }
+
+    pub fn record_drop(&mut self, id: &str, now: i64) {
+        if let Some(b) = self.bucket(id, now) {
+            b.drops = b.drops.saturating_add(1);
+            b.last_drop = now.clamp(0, i64::from(u32::MAX)) as u32;
+        }
     }
 
     /// Замер скорости (Мбит/с). Неудачный не пишем: Cloudflare мог быть закрыт,
@@ -240,6 +250,20 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outage_does_not_double_count_probes() {
+        let mut stats = Stats::default();
+        let t = 1_800_000_000;
+        stats.record("a", t, None);
+        stats.record_drop("a", t+1);
+        stats.record_drop("a", t+2);
+        let b = stats.nodes["a"][0];
+        assert_eq!((b.ok, b.fail, b.drops, b.last_drop), (0, 1, 2, (t+2) as u32));
+        stats.record("a", t+168*3600, Some(40));
+        assert_eq!(stats.nodes["a"].len(), 1);
+        assert_eq!(stats.nodes["a"][0].drops, 0);
+    }
 
     #[test]
     fn scores() {

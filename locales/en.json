@@ -1,4 +1,7 @@
 {
+ "Новое уведомление в rxVPN": "New notification in rxVPN",
+ "Проверь подписку и интервал обновления": "Check the subscription and update interval",
+ "Не удалось сохранить интервал": "Could not save update interval",
  "Выходной IP изменился": "Exit IP changed",
  "Проверь основной выход VPN в окне rxVPN": "Check the main VPN exit in rxVPN",
  "Сначала подключись к VPN": "Connect to the VPN first",

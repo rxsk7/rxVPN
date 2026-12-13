@@ -152,3 +152,52 @@ body {font-family:"Segoe UI Variable Text","Segoe UI",sans-serif}
   .home .home-side {row-gap:8px}
   .home .home-main .landscape {min-height:180px;padding-block:14px}
 }
+
+/* Connection checks, quality history and subscription controls. */
+.home .home-side #exit-card {grid-column:auto}
+#network-home {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;min-width:0;background:var(--card);border-radius:var(--radius);box-shadow:var(--card-shadow);color:var(--accent);padding:10px 18px}
+#network-home span {font-size:12px;color:var(--muted)}
+#network-home:hover {outline:1px solid var(--accent)}
+dialog.monitor {width:min(510px,94vw);max-height:88vh;padding:22px}
+.monitor p {line-height:1.45;font-size:13px;margin:9px 0}
+.monitor h3 {font-size:14px;margin:18px 0 8px}
+.monitor select,.monitor input {border:1px solid var(--line);border-radius:10px;width:100%;padding:10px;background:var(--fill);color:var(--text);font:inherit;margin:5px 0 10px}
+.monitor option {color:var(--text);background:var(--card)}
+.monitor input[hidden]{display:none}
+.monitor progress {width:100%;height:8px;accent-color:var(--accent)}
+.monitor-row {display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line);align-items:baseline;font-variant-numeric:tabular-nums;font-size:13px;overflow-wrap:anywhere}
+.monitor-row span,.monitor-tiles span,.chart-axis {color:var(--muted)}
+.monitor-row strong {text-align:right;max-width:65%}
+.monitor .good strong {color:var(--accent)}
+.monitor .notice strong {color:#dc9135}
+.monitor .advice {margin:14px 0;font-size:14px}
+.monitor button.run-check {background:var(--accent);color:var(--bg);text-align:center;font-weight:650;margin-bottom:12px}
+.monitor button.run-check:disabled {opacity:.68}
+.monitor-period,.monitor-tiles,.chart-axis,.latency-chart {display:flex;gap:6px;justify-content:space-between}
+.monitor-period button {text-align:center;padding:8px 0;margin:0 0 14px}
+.monitor-period [aria-pressed=true] {box-shadow:inset 0 0 0 1px var(--accent);color:var(--accent)}
+.monitor-tiles div {flex:1;min-width:0;border-radius:12px;background:var(--fill);padding:12px 9px;overflow-wrap:anywhere}
+.monitor-tiles strong {display:block;font-size:clamp(16px,3vw,21px);margin-top:5px}
+.monitor-tiles span,.chart-axis {font-size:12px}
+.latency-chart {height:112px;align-items:end;gap:0;background:repeating-linear-gradient(to top,var(--line) 0 1px,transparent 1px 28px)}
+.monitor .latency-chart button {margin:0;min-width:0;padding:0 2px;height:100%;border-radius:4px;display:flex;align-items:end;background:none}
+.monitor .latency-chart button:is(:hover,.selected) {background:var(--fill);outline:1px solid var(--accent)}
+.latency-chart span {display:block;width:100%;background:var(--accent);border-radius:4px 4px 0 0}
+.latency-chart .issue span {background:#dc9135}
+.latency-chart .empty span {background:var(--muted)}
+.chart-axis {padding-top:7px}
+.monitor .chart-detail {color:var(--text);font-variant-numeric:tabular-nums}
+#screen-privacy {background:var(--card);color:var(--text);border:1px solid var(--line);padding:36px 26px;text-align:center;border-radius:22px;width:min(410px,90vw)}
+#screen-privacy::backdrop {background:#0b1524;backdrop-filter:none}
+#screen-privacy small {color:var(--accent);font-weight:bold;font-size:18px}
+#screen-privacy strong {display:block;margin:18px 0;color:var(--accent)}
+#screen-privacy p {line-height:1.55;color:var(--muted);margin:18px 0}
+body:has(#screen-privacy[open]) > :not(#screen-privacy) {visibility:hidden!important}
+
+dialog.monitor[open],#screen-privacy[open] {animation:none}
+#screen-privacy:focus {outline:0}
+#screen-privacy::backdrop {animation:none}
+@media(min-width:821px) and (max-width:1050px) {
+  [data-theme=aurora] .tabs button {padding-inline:7px}
+  [data-theme=aurora] .shortcuts button {padding-inline:6px}
+}

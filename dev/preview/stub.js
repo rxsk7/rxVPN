@@ -17,7 +17,7 @@
   ];
   const on = mode === "on";
   const view = {
-    servers, list_filter: { hide_dead: false, dedup: false }, lang: q.get("lang") || "ru",
+    connection_gen:1, servers, list_filter: { hide_dead: false, dedup: false }, lang: q.get("lang") || "ru",
     subscriptions: mode === "empty" ? [] : [{ id: "s1", name: "Мой VPN-сервис", url: "https://example.com/sub", nodes: 4, updated: 0, usage: { upload: 1e9, download: 21e9, total: 100e9, expire: Date.now() / 1000 + 86400 * 23 } }],
     settings, selected: mode === "empty" ? null : "a1", auto: false, connected: on, active_id: on ? "a1" : null,
     active_name: on ? "🇳🇱 Нидерланды" : null, tun_active: false, is_admin: false, testing: false, speed_all: false,
@@ -96,7 +96,15 @@
       if(i<0)view.favorites.push([id,sub]);else view.favorites.splice(i,1);
       return view;
     },
-    quality_history: ()=>[{h:Math.floor(Date.now()/3600000),ok:18,fail:1,ms:770}],
+    quality_history: ()=>Array.from({length:168},(_,i)=>{
+      const h=Math.floor(Date.now()/3600000)-167+i;
+      return {h,ok:18,fail:i%13===0?2:0,ms:18*(45+(i*31)%53),drops:i%19===0?1:0,last_drop:h*3600+5};
+    }),
+    set_sub_hours: ({id,hours})=>{view.sub_intervals??={};view.sub_intervals[id]=hours;},
+    set_screen_privacy: ({enabled})=>{view.screen_privacy=enabled;},
+    connection_report: ()=>({generation:view.connection_gen,tun:true,kill:true,https:true,
+      ipv4:"192.0.2.4",ipv6:"2001:db8::4",routed:"192.0.2.4",
+      dns:[{servers:[{ip:"192.0.2.5",country_code:"CZ",asn:"Example"}]},"ipleak.net"]}),
     get_mini_view: () => ({ view, generation, stats: view.connected && stats?.generation === generation ? stats : null }),
     get_log: () => log,
     take_startup_action: () => null,
@@ -129,6 +137,48 @@
       listen: async (name, cb) => { (handlers[name] ||= []).push(cb); return () => {}; },
     },
   };
+  // Run /?state=on&test=monitor with the preview server, without a live VPN.
+  if (q.get("test") === "monitor") addEventListener("load", async ()=>{
+    const byId=id=>document.getElementById(id);
+    const dialog=()=>document.querySelector("dialog[open]");
+    const delay=()=>new Promise(resolve=>setTimeout(resolve,80));
+    const verify=(ok,step)=>{if(!ok)throw Error(step);};
+    try {
+      await delay();
+      byId("network-home").click();
+      await dialog().querySelector(".run-check").onclick();
+      verify(dialog().textContent.includes("192.0.2.5") && dialog().textContent.includes("2001:db8::4"),"addresses");
+      view.connection_gen++;
+      for(const cb of handlers["state-changed"])cb({});
+      await delay();
+      verify(!dialog().textContent.includes("192.0.2.5"),"stale DNS");
+      dialog().close();
+      byId("btn-quality").click();
+      await delay();
+      verify(dialog().querySelectorAll(".latency-chart button").length===24,"day");
+      dialog().querySelector(".monitor-period").lastElementChild.click();
+      verify(dialog().querySelectorAll(".latency-chart button").length===28,"week");
+      dialog().close();
+      for(const [mode,expected] of [["custom",6],["off",0],["inherit",null]]){
+        byId("btn-subscriptions").click();
+        const d=dialog(),menu=d.querySelectorAll("select")[1];
+        menu.value=mode;
+        menu.onchange();
+        if(mode==="custom")d.querySelector("input").value="6";
+        await d.querySelector("button.run-check").onclick();
+        verify(view.sub_intervals.s1===expected,mode);
+      }
+      await byId("privacy-toggle").onclick();
+      verify(view.screen_privacy && dialog().id==="screen-privacy","cover");
+      verify(getComputedStyle(byId("cur-name")).visibility==="hidden","server hidden");
+      await byId("privacy-exit").onclick();
+      verify(!dialog() && !view.screen_privacy,"restore");
+      document.body.textContent="PASS: diagnostics / stale DNS / 24h / 7d / schedules / privacy";
+    }catch(e){
+      dialog()?.close();
+      document.body.textContent="FAIL: "+e.message;
+    }
+  });
   // Regression test: run serve.py and open /?test=profiles (default Russian UI).
   // Exercise the same controls and Tauri events as users, never call profiles() directly.
   if (q.get("test") === "profiles") addEventListener("load", async () => {

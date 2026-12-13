@@ -174,6 +174,7 @@ function render() {
   if (V.lang && i18n.set(V.lang)) langChanged();
   renderVps();
   renderHealth();
+  monitorRender();
   const sel = V.servers.find((s) => s.id === V.selected);
   const zMode = !!V.settings.zapret;
   const selective = !!V.vpn_rules_in_zapret;
@@ -850,6 +851,7 @@ function usageText(u) {
   const used = u.upload + u.download;
   if (u.total > 0) {
     parts.push(t("{n} из {n2}", { n: fmtBytes(used), n2: fmtBytes(u.total) }));
+    parts.push(t("Осталось")+" "+fmtBytes(Math.max(0,u.total-used)));
     warn ||= used >= u.total * 0.9;
   } else if (used > 0) parts.push(t("{n} · безлимит", { n: fmtBytes(used) }));
   if (u.expire > 0) {
@@ -902,6 +904,7 @@ function group(g, servers, best) {
         hint: t("Имя другой папки — сольются в одну. «Разобрать» — сервера останутся, без папки.") }), "ghost small icon");
   }
   if (sub) {
+    btn("◷",t("Трафик и обновления"),()=>subscriptionsPanel(sub.id),"ghost small icon");
     const fb = btn(t("Фильтр"), t("Только нужные страны и слова — например, «только NL, DE»"), () => openFilter(sub), "ghost small toggle");
     const f = sub.filter || {};
     if (f.countries?.length || f.words?.length) {
@@ -3489,21 +3492,246 @@ function serverButtons(s,acts) {
   };
   acts.append(b);
 }
-async function quality(s) {
-  const buckets=await call("quality_history",{id:s.id});
-  const d=dashPanel(s.name);
-  for(const [hours,label] of [[24,t("24 часа")],[168,t("7 дней")]]){
-    const sample=buckets.filter(b=>b.h>Math.floor(Date.now()/3600000)-hours);
-    const sum=k=>sample.reduce((n,b)=>n+(b[k]||0),0);
-    const ok=sum("ok"), count=ok+sum("fail");
-    d.append(el("strong","",label));
-    if(!count){d.append(el("p","",t("Пока нет проверок")));continue;}
-    const meter=el("meter");
-    meter.value=ok/count;
-    d.append(meter,el("p","",`${ok}/${count} · ${Math.round(meter.value*100)}%`+
-      (ok?` · ${Math.round(sum("ms")/ok)} ms`:"")+(sum("sn")?` · ${(sum("sp")/sum("sn")/10).toFixed(1)} Mbps`:"")));
-  }
+function monitorRow(parent,label,value,tone="") {
+  const row=el("div","monitor-row "+tone);
+  row.append(el("span","",label),el("strong","",value));
+  parent.append(row);
 }
+function monitorPanel(title) {
+  const d=dashPanel(title);
+  d.classList.add("monitor");
+  return d;
+}
+function diagnostics(){
+  const d=monitorPanel(t("Центр диагностики"));
+  const run=el("button","run-check",t("Проверить подключение"));
+  const results=el("div"), advice=el("div","advice");
+  results.setAttribute("aria-live","polite");
+  const hint=el("p","",t("Запросы к ipify, Cloudflare, ipleak.net и bash.ws. Правила сайтов могут вывести запрос напрямую. В TUN проверяется системный DNS."));
+  d.append(hint,run,results,advice);
+  const local=()=>{
+    results.replaceChildren();
+    monitorRow(results,t("Основной сервер"),V.connected ? V.active_name||t("Подключено") : t("Не подключено"));
+    monitorRow(results,"Kill Switch",V.kill_on?t("Активен"):t("Не активен"),V.kill_on?"good":"notice");
+  };
+  local();
+  if(!V.connected) advice.textContent=t("Для сетевых проверок подключись к VPN.");
+  const expire=()=>{
+    local();
+    advice.textContent=t("Подключение изменилось. Запусти проверку заново.");
+    d.removeAttribute("data-generation");
+  };
+  d.id="network-panel";
+  d.expire=expire;
+  run.onclick=async()=>{
+    if(run.disabled)return;
+    local();
+    if(!V.connected){advice.textContent=t("Для сетевых проверок подключись к VPN.");return;}
+    run.disabled=true;
+    d.dataset.generation=String(V.connection_gen);
+    run.textContent=t("Проверяю сеть…");
+    advice.replaceChildren();
+    try {
+      const r=await invoke("connection_report");
+      if(!d.open)return;
+      if(String(r.generation)!==d.dataset.generation || !V.connected || V.connection_gen!==r.generation){expire();return;}
+      results.replaceChildren();
+      const tips=[],missing=t("Нет ответа");
+      monitorRow(results,t("Основной сервер"),V.active_name||t("Подключено"));
+      monitorRow(results,"HTTPS · Cloudflare",r.https?t("Доступен"):missing,r.https?"good":"notice");
+      if(!r.https) tips.push(t("Проверь доступ к другим сайтам или выбери другой сервер."));
+      monitorRow(results,"IPv4 · VPN",r.ipv4||missing,r.ipv4?"":"notice");
+      monitorRow(results,"IPv6 · VPN",r.ipv6||missing);
+      if(!r.ipv6)tips.push(t("IPv6 не подтверждён. Это может зависеть от сервера или DNS."));
+      const comparable=r.ipv4 && r.routed;
+      monitorRow(results,t("IPv4 по правилам"),r.routed||missing,comparable && r.ipv4===r.routed?"good":"notice");
+      if(comparable && r.ipv4!==r.routed)tips.push(t("Выходы отличаются. Проверь правила для api.ipify.org и ротацию IP у провайдера."));
+      if(!comparable)tips.push(t("Недостаточно данных для сравнения маршрутов IPv4."));
+      const resolvers=r.dns?.[0]?.servers||[];
+      monitorRow(results,r.tun?t("DNS системы"):t("DNS прокси"),resolvers.length?r.dns[1]+" · "+resolvers.length:missing,resolvers.length?"":"notice");
+      for(const x of resolvers)monitorRow(results,x.ip,[x.country_code,x.asn].filter(Boolean).join(" · ")||"—");
+      tips.push(resolvers.length?t("Сравни список DNS с ожидаемыми серверами. География сама по себе не доказывает отсутствие утечки."):t("DNS не определён. Повтори проверку позже."));
+      monitorRow(results,"Kill Switch",r.kill?t("Активен"):t("Не активен"),r.kill?"good":"notice");
+      if(!r.kill)tips.push(t("Для защиты при обрыве проверь Kill Switch в режиме «Все программы»."));
+      advice.append(el("strong","",t("Как читать результат")));
+      for(const tip of tips)advice.append(el("p","",tip));
+      advice.append(el("p","",t("Сравнивается один адрес через VPN и через локальный прокси с правилами. Тест не прерывает туннель и не проверяет WebRTC.")));
+    } catch(e) { if(d.open)advice.textContent=String(e); }
+    finally { run.disabled=false;run.textContent=t("Проверить подключение"); }
+  };
+  dashAction(d,t("Маршрут сайта"),routeLookup);
+  dashAction(d,t("Качество серверов"),()=>quality());
+}
+
+function subscriptionsPanel(selected){
+  const d=monitorPanel(t("Мои подписки"));
+  if(!V.subscriptions.length){d.append(el("p","",t("Подписок пока нет")));return;}
+  const select=el("select"),box=el("div");
+  select.setAttribute("aria-label",t("Мои подписки"));
+  for(const s of V.subscriptions)select.add(new Option(s.name,s.id));
+  if(selected)select.value=selected;
+  d.append(select,box);
+  function paint() {
+    const sub=V.subscriptions.find(s=>s.id===select.value);
+    box.replaceChildren();
+    if(!sub)return;
+    const u=sub.usage;
+    if(u){
+      const used=(u.upload||0)+(u.download||0);
+      if(u.total>0){
+        const pct=Math.min(100,Math.round(used/u.total*100));
+        monitorRow(box,t("Осталось"),fmtBytes(Math.max(0,u.total-used)),pct>=90?"notice":"good");
+        const meter=el("progress");
+        meter.max=u.total;meter.value=Math.min(u.total,used);
+        box.append(meter);
+      }
+      monitorRow(box,t("Использовано"),fmtBytes(used)+(u.total>0?" / "+fmtBytes(u.total):""));
+      const days=Math.ceil((u.expire*1000-Date.now())/86400000);
+      monitorRow(box,t("Срок действия"),u.expire>0?new Date(u.expire*1000).toLocaleDateString(i18n.lang()==="en"?"en-GB":"ru-RU")+" · "+(days>0?t("Осталось дней: {n}",{n:days}):t("закончилась")):"—",days<=3&&u.expire>0?"notice":"");
+    } else box.append(el("p","",t("Провайдер не передал данные о трафике и сроке.")));
+    monitorRow(box,t("Обновлено"),sub.updated_at?new Date(sub.updated_at*1000).toLocaleString():"—");
+    const mode=el("select"), hours=el("input"),save=el("button","run-check",t("Сохранить"));
+    const interval=V.sub_intervals?.[sub.id];
+    const label=t("Автообновление подписки");
+    mode.setAttribute("aria-label",label);
+    mode.add(new Option(t("Как в настройках")+" · "+(V.settings.sub_update_hours?t("{n} ч",{n:V.settings.sub_update_hours}):t("выключено")),"inherit"));
+    mode.add(new Option(t("Только вручную"),"off"));
+    mode.add(new Option(t("Свой интервал в часах"),"custom"));
+    mode.value=interval==null?"inherit":interval===0?"off":"custom";
+    hours.type="number";hours.min="1";hours.max="168";hours.step="1";hours.required=true;
+    hours.setAttribute("aria-label",t("Свой интервал в часах"));
+    hours.value=interval||Math.min(V.settings.sub_update_hours||12,168);
+    mode.onchange=()=>hours.hidden=mode.value!=="custom";
+    mode.onchange();
+    save.onclick=async()=>{
+      if(mode.value==="custom"&&!hours.reportValidity())return;
+      save.disabled=select.disabled=true;
+      try{
+        await call("set_sub_hours",{id:sub.id,hours:mode.value==="inherit"?null:mode.value==="off"?0:hours.valueAsNumber});
+        await refresh();d.close();toast(t("Сохранено"));
+      }catch{save.disabled=select.disabled=false;}
+    };
+    box.append(el("h3","",label),mode,hours,save,el("p","",t("Свой интервал от 1 до 168 часов заменяет общий. Клиент сверяет расписание раз в 10 минут. Предупреждения за 3 дня и при остатке до 10% зависят от данных провайдера и настроек уведомлений.")));
+  }
+  select.onchange=paint;paint();
+}
+
+function quality(server){
+  const d=monitorPanel(t("Качество серверов"));
+  if(!V.servers.length){d.append(el("p","",t("Нет серверов")));return;}
+  const select=el("select"),period=el("div","monitor-period"),body=el("div");
+  select.setAttribute("aria-label",t("Качество серверов"));
+  const nodes=V.servers;
+  nodes.forEach((s,i)=>select.add(new Option(s.name+" · "+(s.stab?s.stab.pct+"%":"—"),String(i))));
+  const initial=server||homeServer();
+  select.selectedIndex=Math.max(0,nodes.findIndex(s=>s.id===initial?.id && s.sub_id===initial?.sub_id));
+  let hours=24, seq=0, buckets=[];
+  d.append(select,period,body);
+  for(const [span,label] of [[24,t("24 часа")],[168,t("7 дней")]]){
+    const b=el("button","",label);
+    b.value=span;
+    b.onclick=()=>{hours=span;paint();};
+    period.append(b);
+  }
+  const time=h=>new Date(h*3600000).toLocaleString(i18n.lang()==="en"?"en-GB":"ru-RU",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+  function paint(){
+    for(const b of period.children)b.setAttribute("aria-pressed",String(+b.value===hours));
+    const now=Math.floor(Date.now()/3600000),first=now-hours+1;
+    const windowed=buckets.filter(b=>b.h>=first&&b.h<=now);
+    body.replaceChildren();
+    const sum=k=>windowed.reduce((n,b)=>n+(b[k]||0),0);
+    const ok=sum("ok"),fail=sum("fail"),n=ok+fail,drops=sum("drops");
+    if(!n&&!drops&&!sum("sn")){body.append(el("p","",t("Пока нет проверок")),el("p","",t("Открой «Сервера» и нажми «Проверить все», чтобы собрать данные.")));return;}
+    const tiles=el("div","monitor-tiles");
+    const pct=n?100*ok/n:0;
+    for(const [label,value] of [[t("Доступность"),n?(Math.floor(pct*10)/10)+"%":"—"],[t("Задержка"),ok?Math.round(sum("ms")/ok)+" ms":"—"],[t("Сбои"),drops]]){
+      const tile=el("div");
+      tile.append(el("span","",label),el("strong","",String(value)));
+      tiles.append(tile);
+    }
+    body.append(tiles);
+    const chart=el("div","latency-chart"),detail=el("p","chart-detail"),axis=el("div","chart-axis");
+    const step=hours===24?1:6,points=[];
+    for(let start=first;start<=now;start+=step){
+      const point={start,ok:0,fail:0,ms:0,drops:0};
+      for(const b of windowed)if(b.h>=start&&b.h<start+step)
+        for(const k of ["ok","fail","ms","drops"])point[k]+=b[k]||0;
+      point.delay=point.ok?Math.round(point.ms/point.ok):null;
+      points.push(point);
+    }
+    const max=Math.max(1,...points.map(p=>p.delay||0));
+    for(const p of points){
+      const bar=el("button",p.drops||p.fail?"issue":p.ok?"":"empty");
+      const fill=el("span");
+      fill.style.height=(p.ok?Math.max(6,100*p.delay/max):p.fail||p.drops?7:2)+"%";
+      bar.append(fill);
+      const caption=time(p.start)+" · "+(p.ok?p.delay+" ms":"—")+" · "+p.ok+"/"+(p.ok+p.fail)+" · "+t("Сбои")+" "+p.drops;
+      bar.setAttribute("aria-label",caption);
+      bar.onclick=bar.onfocus=bar.onmouseenter=()=>{
+        detail.textContent=caption;
+        for(const x of chart.children)x.classList.toggle("selected",x===bar);
+      };
+      chart.append(bar);
+    }
+    axis.append(el("span","",time(first)),el("span","",time(now)));
+    body.append(el("h3","",t("Средняя задержка")+" · "+t("{n} ч",{n:step})),chart,axis,detail);
+    const last=points.findLastIndex(p=>p.ok||p.fail||p.drops);
+    chart.children[Math.max(0,last)].click();
+    monitorRow(body,t("Успешные проверки"),ok+" / "+n);
+    monitorRow(body,t("Стабильность"),n<5?t("Мало данных"):pct>=95?t("Высокая"):pct>=80?t("Средняя"):t("Низкая"),n<5?"":pct>=95?"good":"notice");
+    if(sum("sn"))monitorRow(body,t("Скорость"),(sum("sp")/sum("sn")/10).toFixed(1)+" Mbps");
+    body.append(el("p","",t("Доступность — доля успешных проверок. От 95% стабильность высокая, от 80% — средняя. Янтарным отмечены интервалы с ошибками, серым — без замеров.")));
+    body.append(el("h3","",t("История сбоев")));
+    if(!drops)body.append(el("p","",t("За период сбои не зафиксированы.")));
+    for(const b of windowed.filter(b=>b.drops).reverse())
+      monitorRow(body,time(b.h),b.drops+" · "+t("Последний")+" "+new Date(b.last_drop*1000).toLocaleTimeString(),"notice");
+    body.append(el("p","",t("Сбой — две подряд неудачные проверки активного туннеля. Показаны число сбоев за час и время последнего. Учёт ведётся с версии 1.2.0.")));
+  }
+  async function update(){
+    const my=++seq;
+    buckets=[];
+    body.replaceChildren(el("p","",t("Загрузка…")));
+    try{
+      const data=await invoke("quality_history",{id:nodes[select.selectedIndex].id});
+      if(my===seq&&d.open){buckets=data;paint();}
+    }catch(e){if(my===seq)body.textContent=String(e);}
+  }
+  select.onchange=update;
+  const refreshButton=el("button","",t("Обновить"));
+  refreshButton.onclick=update;
+  d.append(refreshButton);
+  update();
+}
+
+async function screenPrivacy(enabled){
+  const curtain=$("screen-privacy"),exit=$("privacy-exit");
+  if(enabled&&!curtain.open)curtain.showModal();
+  exit.disabled=true;
+  try{
+    await invoke("set_screen_privacy",{enabled});
+    await refresh();
+    if(!enabled)curtain.close();
+  } catch(e){
+    $("privacy-status").textContent=t("Не удалось изменить режим приватности");
+    if(enabled)curtain.close();
+    toast(t("Не удалось изменить режим приватности"),true);
+  } finally {exit.disabled=false;}
+}
+function monitorRender(){
+  const network=$("network-panel");
+  if(network?.dataset.generation && (!V.connected||String(V.connection_gen)!==network.dataset.generation))network.expire();
+  const curtain=$("screen-privacy");
+  if(V.screen_privacy&&!curtain.open){curtain.showModal();$("privacy-exit").disabled=false;}
+  $("privacy-status").textContent=V.connected?t("Подключено"):V.kill_on||V.proxy_blocked?t("VPN упал"):t("Не подключено");
+}
+$("screen-privacy").oncancel=e=>e.preventDefault();
+$("privacy-exit").onclick=()=>screenPrivacy(false);
+$("privacy-toggle").onclick=()=>screenPrivacy(true);
+$("btn-network").onclick=diagnostics;
+$("btn-quality").onclick=()=>quality();
+$("btn-subscriptions").onclick=()=>subscriptionsPanel();
+$("network-home").onclick=diagnostics;
+
 function subHistory(sub) {
   const d=dashPanel(t("История подписки"));
   const changes=V.sub_changes?.[sub.id]||[];
@@ -3730,6 +3958,8 @@ function quickFind(){
   d.append(query,results);
   query.focus();
   const options=[
+    [t("Центр диагностики"),diagnostics],[t("Качество серверов"),()=>quality()],
+    [t("Мои подписки"),()=>subscriptionsPanel()],[t("Приватность"),()=>screenPrivacy(true)],
     [t("Маршрут сайта"),routeLookup],[t("Профили"),()=>profiles()],
     [t("Оформление"),()=>$("appearance").click()],[t("Мои сервисы"),()=>$("btn-pick").click()],
     [t("Настройки"),()=>$("btn-settings").click()],
