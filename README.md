@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="ui/img/avalanche-k2.gif" width="150" alt="rxvpn">
+  <img src="ui/img/k2-mountain.png" width="150" alt="rxvpn">
 </p>
 
 <h1 align="center">rxvpn</h1>

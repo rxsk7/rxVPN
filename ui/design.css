@@ -45,7 +45,7 @@ body {font-family:"Segoe UI Variable Text","Segoe UI",sans-serif}
   display:flex;align-items:center;justify-content:center;gap:8px;
   width:142px;height:43px;border-radius:12px;padding:0;
   background:#e5f2ff;color:#112336;font:600 14px var(--font-display);
-  box-shadow:none;animation:none;transition:background .16s;transform:none;
+  box-shadow:none;animation:none;transition:none;transform:none;
 }
 .landscape #btn-connect:hover {background:#fff}
 .power-icon {flex:none;pointer-events:none}
@@ -128,18 +128,8 @@ body {font-family:"Segoe UI Variable Text","Segoe UI",sans-serif}
   [data-theme=aurora] .landscape #btn-connect {width:84px;height:84px}
 }
 
-/* The animated layer belongs to the landscape, outside the button hit area. */
-.landscape,.m-hero {position:relative;isolation:isolate;overflow:hidden}
 .m-hero {border-radius:16px}
-.k2-anim {position:absolute;inset:0;z-index:-2;width:100%;height:100%;object-fit:cover;object-position:50% 32%;pointer-events:none;opacity:0;transition:opacity .28s}
-.landscape::before,.m-hero::before {content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#051524d9,transparent 83%);pointer-events:none;opacity:0;transition:opacity .28s}
-[data-theme=aurora] .landscape::before,.m-hero::before {background:linear-gradient(#05091920,#030919bd)}
-.connecting > .k2-anim,.connecting::before {opacity:1}
-.m-hero.connecting {--orange:#fff;--muted:#f2f6ff}
 #tor-warning,#m-tor {color:var(--orange);font-weight:600}
 #tor-warning {background:var(--card);padding:10px 14px;white-space:normal}
-@media(prefers-reduced-motion:reduce){.k2-anim,.connecting::before {display:none}}
 
-.landscape canvas.k2-anim {object-fit:fill}
-
-.landscape .hero-sub.pending::after {display:none}
+.mini #btn-connect,.home #power-label {transition:none}

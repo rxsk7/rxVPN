@@ -129,7 +129,7 @@ button.icon:hover { color: var(--text); background: var(--fill); }
 .status[data-state="on"] { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
 .status[data-state="on"] .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
 .status[data-state="busy"] { color: var(--orange); background: color-mix(in srgb, var(--orange) 14%, transparent); }
-.status[data-state="busy"] .dot { background: var(--orange); animation: pulse 1s infinite; }
+.status[data-state="busy"] .dot { background: var(--orange); }
 @keyframes pulse { 50% { opacity: .3; } }
 
 .banner {
@@ -194,7 +194,7 @@ button.icon:hover { color: var(--text); background: var(--fill); }
   color: #fff; background: linear-gradient(180deg, color-mix(in srgb, var(--green) 92%, #fff 8%), color-mix(in srgb, var(--green) 85%, #000 15%));
   box-shadow: 0 0 0 6px color-mix(in srgb, var(--green) 16%, transparent), 0 10px 30px color-mix(in srgb, var(--green) 38%, transparent);
 }
-.power.busy { color: var(--orange); animation: pulse 1s infinite; }
+.power.busy { color: var(--orange); }
 .power-side { min-width: 0; flex: 1; }
 .power-label { font: 600 17px/1.2 var(--font-display); letter-spacing: -.015em; margin-bottom: 4px; }
 .cur-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

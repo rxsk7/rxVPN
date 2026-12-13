@@ -19,7 +19,7 @@ $("m-pin").onclick = async () => {
 
 let V = null;          // состояние из Rust (View)
 let busy = false;      // ждём ответа на «Подключить / Отключить»
-let connecting = false; // именно подключаемся (для GIF-лавины)
+let connecting = false;
 let connectionError = "";
 let connectStage = "";
 let connSince = null;
@@ -46,20 +46,6 @@ function clock(ms) {
   return `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
 }
 
-// GIF с лавиной — только пока подключаемся; каждый раз с первого кадра.
-let gifShown = false;
-document.addEventListener("visibilitychange",renderAvalanche);
-matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change",renderAvalanche);
-function renderAvalanche() {
-  const want = !document.hidden && busy && connecting && !matchMedia("(prefers-reduced-motion: reduce)").matches;
-  document.querySelector(".m-hero").classList.toggle("connecting", want);
-  if (want === gifShown) return;
-  gifShown = want;
-  const img = document.querySelector(".m-hero .k2-anim");
-  if (want) { img.removeAttribute("src"); img.src = "img/avalanche-k2.gif"; }
-  else setTimeout(() => { if (!gifShown) img.removeAttribute("src"); }, 400);
-}
-
 function render() {
   if (!V) return;
   if (V.lang) i18n.set(V.lang);
@@ -70,7 +56,6 @@ function render() {
   b.classList.toggle("on", on);
   b.classList.toggle("busy", busy);
   b.setAttribute("aria-label", isOn() ? t("Отключить") : t("Подключить"));
-  renderAvalanche();
   $("m-tor").classList.toggle("hidden",!V.settings.tor_mode || V.settings.tor_mode==="off");
   $("m-tor").textContent=t("Tor недоступен");
 
@@ -102,7 +87,6 @@ function render() {
   else sub = V.servers.length || V.settings.zapret ? t("Нажми кнопку, чтобы подключиться") : t("Добавь сервер в большом окне");
   $("m-sub").textContent = !V.kill_on && !V.proxy_blocked && connectionError || sub;
   $("m-sub").title = connectionError;
-  $("m-sub").classList.toggle("pending", busy && connecting);
   $("m-speed").classList.toggle("idle", !V.connected);
   renderSpeed();
   $("m-pause").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));

@@ -56,10 +56,6 @@ body { flex-direction: row; }
 .home-main .power-wrap { grid-area: peak; }
 .home-main .power-label { grid-area: label; align-self: end; }
 .home-main .hero-sub { grid-area: sub; text-align: left; margin: 0; }
-.hero-sub.pending::after {
-  content: ""; display: block; width: min(255px, 100%); height: 3px; margin-top: 7px;
-  border-radius: 2px; background: repeating-linear-gradient(90deg, var(--orange) 0 30%, transparent 30% 34%);
-}
 .hero-sub.connection-error { white-space: normal; overflow-wrap: anywhere; color: var(--orange); }
 .home-main #btn-kill-release { grid-area: kill; justify-self: start; }
 .home-main #btn-current { grid-area: srv; margin-top: 8px; }
@@ -84,11 +80,6 @@ body { flex-direction: row; }
 /* ---------- кнопка питания ---------- */
 .power-wrap { position: relative; width: 168px; height: 168px; display: grid; place-items: center; }
 .power-wrap::before { content: ""; position: absolute; inset: 0; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--line); pointer-events: none; }
-.power-wrap:has(.power.on)::before {
-  box-shadow: none; background: radial-gradient(circle, transparent 58%, var(--glow) 61%, transparent 72%);
-  animation: breathe 3.4s ease-in-out infinite;
-}
-@keyframes breathe { 50% { transform: scale(1.07); opacity: .45; } }
 .home .power, .home .power:hover, .home .power.on, .home .power.busy {
   width: 136px; height: 136px; padding: 0; position: relative; overflow: hidden; border-radius: 50%;
   background: #0a338a; color: transparent; animation: none;
@@ -96,10 +87,6 @@ body { flex-direction: row; }
   transition: box-shadow .5s, transform .1s;
 }
 .home .power.on { box-shadow: 0 0 0 2px var(--green), 0 16px 48px var(--glow); }
-.home .power:active { transform: scale(.97); }
-@media (prefers-reduced-motion: reduce) {
-  .power-wrap::before { animation: none !important; }
-}
 .home .power-label { font: 700 26px/1.15 var(--font-display); letter-spacing: -.025em; margin: 0; transition: color .3s; }
 .home .power-label.on { color: var(--green); }
 .home .power-label.busy { color: var(--orange); }

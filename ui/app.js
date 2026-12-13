@@ -311,94 +311,8 @@ function fmtClock(ms) {
 }
 let connectStage = "";
 let connectError = "";
-let snowActive = false;
 let connecting = false; // нажали «Подключить» и ждём ответа (busy бывает и при отключении)
-// Coordinates follow the same cover crop as the landscape photo.
-const snowLayer = document.querySelector(".landscape .k2-anim");
-const snowMotion = matchMedia("(prefers-reduced-motion: reduce)");
-let snowFrame = 0;
-function startSnow() {
-  const ctx = snowLayer.getContext("2d");
-  if (!ctx) return;
-  const sprite = document.createElement("canvas");
-  sprite.width=sprite.height=96;
-  const puff=sprite.getContext("2d");
-  const shade=puff.createRadialGradient(44,40,1,48,48,48);
-  shade.addColorStop(0,"#fff");
-  shade.addColorStop(.4,"#e3f2ffbf");
-  shade.addColorStop(.78,"#b6d6f548");
-  shade.addColorStop(1,"#b8d8ff00");
-  puff.fillStyle=shade;
-  puff.fillRect(0,0,96,96);
-  // Bake small clumps of powder once. The repeated sprite keeps per-frame work low.
-  for(let i=0;i<650;i++){
-    const a=Math.random()*Math.PI*2;
-    const distance=Math.random()**.65*43;
-    puff.fillStyle=i%3===0?"#a8c6df37":"#f5fbff63";
-    puff.beginPath();
-    puff.arc(48+distance*Math.cos(a),48+distance*Math.sin(a),.3+Math.random()**3*3,0,Math.PI*2);
-    puff.fill();
-  }
-  const grains=Array.from({length:320},()=>[Math.random(),Math.random()-.5,Math.random(),Math.random()]);
-  const start=performance.now();
-  function draw(now){
-    if (!snowActive) return;
-    const w=snowLayer.clientWidth, h=snowLayer.clientHeight;
-    const scale=Math.min(2,devicePixelRatio||1);
-    if(w>0 && h>0){
-      const dw=Math.round(w*scale),dh=Math.round(h*scale);
-      if(snowLayer.width!==dw||snowLayer.height!==dh){snowLayer.width=dw;snowLayer.height=dh;}
-      ctx.setTransform(scale,0,0,scale,0,0);
-      ctx.clearRect(0,0,w,h);
-      const time=(now-start)/1000;
-      const aurora=document.documentElement.dataset.theme==="aurora";
-      const ratio=aurora?1942/809:3;
-      const W=Math.max(w,h*ratio),H=W/ratio;
-      const left=(w-W)*(aurora ? .5 : .68),top=(h-H)*(aurora ? .42 : .28);
-      // K2 summit in the original 2172 × 724 landscape. Stay on the near face.
-      const peaks=aurora?[[.947,.462,-1],[.05,.46,1]]:[[.75,.163,-1]];
-      ctx.fillStyle="#eaf7ff";
-      for(const [offset,drift,size,seed] of grains){
-        const z=.2+size;
-        ctx.globalAlpha=(aurora ? .58 : .16)*size;
-        ctx.beginPath();
-        ctx.arc(((offset+time*z*.048)%1)*w,((drift+.5+time*z*.32)%1)*h,.4+size*1.14,0,Math.PI*2);
-        ctx.fill();
-        for(const [px,py,sign] of peaks){
-          const age=time-offset*1.12;
-          if(age<0)continue;
-          const t=(age%1.95)/1.95;
-          const fall=.18*t+.83*t*t;
-          const travel=H*fall;
-          const spread=H*(.009+fall*.52);
-          // The snow accelerates down a narrow chute, then fans out below the ridge.
-          const slope=aurora ? 1.32 : .62+.35*fall+.055*Math.sin(fall*12);
-          const branch=seed>.73 && !aurora ? Math.max(0,fall-.21)*H*.68 : 0;
-          const x=left+px*W+sign*travel*slope+branch+drift*spread+Math.sin(11*t+seed*5)*travel*.051;
-          const y=top+py*H+travel-(.5+drift)*spread*.22;
-          const r=H*(.007+.103*t)*(.28+size);
-          ctx.globalAlpha=Math.min(1,t*12)*Math.min(1,(1-t)*4)*(.14+seed*.41);
-          ctx.drawImage(sprite,x-r,y-r,2*r,2*r);
-        }
-      }
-    }
-    snowFrame=requestAnimationFrame(draw);
-  }
-  snowFrame=requestAnimationFrame(draw);
-}
-document.addEventListener("visibilitychange",renderAvalanche);
-snowMotion.addEventListener("change",renderAvalanche);
-function renderAvalanche() {
-  const want=!document.hidden && busy && connecting && !snowMotion.matches;
-  if (want===snowActive)return;
-  snowActive=want;
-  snowLayer.parentElement.classList.toggle("connecting",want);
-  cancelAnimationFrame(snowFrame);
-  if(want)startSnow();
-}
-
 function renderHero() {
-  renderAvalanche();
   const on = isOn() && !busy;
   if (on && !connSince) connSince = Date.now();
   if (!isOn()) connSince = null;
@@ -435,7 +349,6 @@ function renderHero() {
   } else sub = V.servers.length || V.settings.zapret ? t("Нажми кнопку, чтобы подключиться") : "";
   const failure = !busy && !isOn() && !V.kill_on && !V.proxy_blocked && !V.paused && !V.zapret_testing && connectError;
   $("hero-sub").textContent = failure || sub;
-  $("hero-sub").classList.toggle("pending", busy && connecting);
   $("hero-sub").classList.toggle("connection-error", !!failure);
   $("btn-kill-release").classList.toggle("hidden", !((V.kill_on || V.proxy_blocked) && !V.connected && !busy));
   $("pause-row").classList.toggle("hidden", !(V.connected && !busy && !V.settings.zapret && !V.zapret_testing));
@@ -1230,7 +1143,7 @@ $("btn-connect").onclick = async () => {
   connectStage = "";
   connectError = "";
   ++viewRequest;
-  connecting = !isOn(); // лавина — только при подключении, не при отключении
+  connecting = !isOn();
   setBusy(true);
   $("real-res").textContent = "";
   adminKind = V.settings.zapret ? "zapret" : V.settings.zapret_hybrid ? "hybrid" : "tun";
