@@ -17,7 +17,7 @@ arch-v2 = ["dep:windows-sys"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-rxvpn-core = { path = "../core", features = ["tor"] }
+rxvpn-core = { path = "../core" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tokio = { version = "1", features = ["time", "macros", "sync"] }
 serde = { version = "1", features = ["derive"] }

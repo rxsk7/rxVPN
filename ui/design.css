@@ -11,10 +11,6 @@
   --bg:#100e20; --bar:#151228; --card:#1c1932; --card-2:#282442; --elev:#3b325e;
   --accent:#c4a8ff; --green:#7df0de; --line:#c8aff52b;
 }
-:root[data-theme=obsidian] {
-  --bg:#101113; --bar:#131416; --card:#1b1d20; --card-2:#242629; --elev:#353935;
-  --accent:#bef683; --green:#bef683; --muted:#afb5b1; --line:#ffffff1a; --radius:9px;
-}
 :root[data-theme=amoled] { --bg:#000; --bar:#000; --card:#090909; --card-2:#161616; --elev:#222; }
 :root[data-theme=light] {
   color-scheme:light; --bg:#eff4fa; --bar:#f8fbff; --card:#fff; --card-2:#edf3fa; --elev:#fff;
@@ -46,23 +42,29 @@ body {font-family:"Segoe UI Variable Text","Segoe UI",sans-serif}
 .landscape .power-wrap {justify-self:start;margin:11px 0 0;width:auto;height:auto}
 .landscape .power-wrap::before {display:none}
 .landscape #btn-connect {
-  display:flex;align-items:center;justify-content:center;min-width:176px;width:auto;height:56px;
-  background:#fafcff;color:#101927;border-radius:32px;padding:0 24px 0 62px;font:650 15px var(--font-display);
-  box-shadow:0 6px 26px #0004;transition:transform .18s,background .18s;
+  display:flex;align-items:center;justify-content:center;gap:8px;
+  width:142px;height:43px;border-radius:12px;padding:0;
+  background:#e5f2ff;color:#112336;font:600 14px var(--font-display);
+  box-shadow:none;animation:none;transition:background .16s;transform:none;
 }
-.landscape #btn-connect:hover {transform:translateY(-2px);background:#d6edff}
-.landscape #btn-connect img {inset:5px;width:46px;height:46px;border-radius:50%}
-.landscape #btn-connect.connecting {height:76px;padding-left:82px;border-radius:40px}
-.landscape #btn-connect.connecting img {width:66px;height:66px}
-[data-theme=obsidian] .landscape {background:linear-gradient(90deg,#151618 10%,transparent 80%),url(img/topo.svg) right center/auto 120% no-repeat,#191c1e;border-radius:10px}
-[data-theme=obsidian] #btn-connect {background:#bef683}
+.landscape #btn-connect:hover {background:#fff}
+.power-icon {flex:none;pointer-events:none}
 [data-theme=aurora] .landscape {
   background:linear-gradient(#0b052633,#10072880),url(img/aurora.png) center 42%/cover;
   text-align:center;justify-items:center;grid-template-areas:"peak" "label" "sub";min-height:265px;
 }
 [data-theme=aurora] .landscape .power-wrap {justify-self:center;margin:0}
-[data-theme=aurora] .landscape #btn-connect {min-width:112px;height:112px;padding:0;box-shadow:0 0 0 8px #fff3,0 0 45px #a987ffb3;border-radius:50%}
-[data-theme=aurora] .landscape #btn-connect img {width:100%;height:100%;inset:0}
+[data-theme=aurora] .landscape #btn-connect,.mini #btn-connect {
+  width:112px;height:112px;border-radius:50%;border:2px solid #b1bfcd;
+  background:linear-gradient(150deg,#1d4b52ba,#062138d4);color:#e5f2ff;
+  box-shadow:0 0 0 8px #d5faff24;display:grid;place-items:center;
+}
+[data-theme=aurora] .landscape #btn-connect.on,.mini #btn-connect.on {
+  color:#afffea;border-color:#56e7be;
+  background:radial-gradient(ellipse at 50% 140%,#3decbb80,transparent 72%),linear-gradient(150deg,#1d4b52a3,#062138b3);
+  box-shadow:0 0 0 8px #63f4d535,0 0 48px #22f7bf4a,inset 0 0 25px #32edc251;
+}
+[data-theme=aurora] .power-icon,.mini .power-icon {width:49px;height:49px;stroke-width:1.7}
 [data-theme=aurora] #connect-caption {display:none}
 .home .home-side {gap:12px;align-items:stretch}
 .home-side .mode-block {order:-1}
@@ -93,9 +95,9 @@ body {font-family:"Segoe UI Variable Text","Segoe UI",sans-serif}
   [data-theme=aurora] :is(.shortcuts span,.side .status) {display:none}
   [data-theme=aurora] .col {min-height:0}
 }
-:is([data-theme=obsidian],.compact) .side {width:68px;padding-inline:9px}
-:is([data-theme=obsidian],.compact) .side :is(.brand span,button span,#status-text) {display:none}
-:is([data-theme=obsidian],.compact) .side :is(button,.status) {justify-content:center}
+.compact .side {width:68px;padding-inline:9px}
+.compact .side :is(.brand span,button span,#status-text) {display:none}
+.compact .side :is(button,.status) {justify-content:center}
 @media(max-width:760px){
   .side {width:60px;padding-inline:7px}
   .shortcuts span {display:none}
@@ -119,10 +121,25 @@ body {font-family:"Segoe UI Variable Text","Segoe UI",sans-serif}
 @media(max-width:500px){
   .landscape #power-label {font-size:21px}
   .home .landscape {padding:15px;min-height:180px}
-  .landscape #btn-connect {min-width:0;padding-right:15px}
   .landscape #connect-caption {font-size:13px}
 }
 @media(max-height:740px) and (min-width:821px){
   [data-theme=aurora] .landscape {min-height:200px;padding-block:14px}
-  [data-theme=aurora] .landscape #btn-connect {min-width:84px;height:84px}
+  [data-theme=aurora] .landscape #btn-connect {width:84px;height:84px}
 }
+
+/* The animated layer belongs to the landscape, outside the button hit area. */
+.landscape,.m-hero {position:relative;isolation:isolate;overflow:hidden}
+.m-hero {border-radius:16px}
+.k2-anim {position:absolute;inset:0;z-index:-2;width:100%;height:100%;object-fit:cover;object-position:50% 32%;pointer-events:none;opacity:0;transition:opacity .28s}
+.landscape::before,.m-hero::before {content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#051524d9,transparent 83%);pointer-events:none;opacity:0;transition:opacity .28s}
+[data-theme=aurora] .landscape::before,.m-hero::before {background:linear-gradient(#05091920,#030919bd)}
+.connecting > .k2-anim,.connecting::before {opacity:1}
+.m-hero.connecting {--orange:#fff;--muted:#f2f6ff}
+#tor-warning,#m-tor {color:var(--orange);font-weight:600}
+#tor-warning {background:var(--card);padding:10px 14px;white-space:normal}
+@media(prefers-reduced-motion:reduce){.k2-anim,.connecting::before {display:none}}
+
+.landscape canvas.k2-anim {object-fit:fill}
+
+.landscape .hero-sub.pending::after {display:none}

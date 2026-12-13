@@ -29,7 +29,7 @@ impl TunProfile {
     fn config(&self) -> Result<serde_json::Value, String> {
         let invalid = || trs!("Недопустимый профиль TUN.").to_string();
         let s = &self.settings;
-        if !s.tun || s.zapret || self.nodes.is_empty() || self.prefer >= self.nodes.len() {
+        if self.tor.is_some() || !s.tun || s.zapret || self.nodes.is_empty() || self.prefer >= self.nodes.len() {
             return Err(invalid());
         }
         xray::validate_settings(s)?;
@@ -46,9 +46,6 @@ impl TunProfile {
             self.probe_port,
             self.direct.0,
         ];
-        if let Some((socks, upstream)) = self.tor {
-            ports.extend([socks, upstream]);
-        }
         ports.sort_unstable();
         if ports[0] < 1024
             || ports.windows(2).any(|p| p[0] == p[1])
@@ -71,7 +68,7 @@ impl TunProfile {
             metrics_port: Some(self.metrics_port),
             probe_port: Some(self.probe_port),
             sites: &sites,
-            tor: self.tor,
+            tor: None,
             direct: Some((self.direct.0, &self.direct.1)),
         };
         let config = xray::build_run_config(&upstream, s, &opts);
@@ -292,6 +289,18 @@ mod tests {
             direct: (16013, "0123456789abcdef0123456789abcdef".into()),
             tor: None,
         }
+    }
+
+    #[test]
+    fn disabled_tor_rejects_transport_and_preserves_block() {
+        let mut p = profile();
+        p.rules_only = false;
+        p.settings.tor_mode = xray::TorMode::Sites;
+        p.settings.tor_sites = vec!["example.org".into()];
+        let c = p.config().unwrap();
+        assert!(c["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "tor" && o["protocol"] == "blackhole"));
+        p.tor = Some((16601, 16602));
+        assert!(p.config().is_err());
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -28,7 +28,7 @@ pub fn export(store: &Store, app_version: &str, now: i64) -> String {
         format: FORMAT,
         app_version: app_version.into(),
         created_at: now,
-        store: store.clone(),
+        store: store.committed_snapshot(),
     })
     .expect("Store всегда сериализуется")
 }

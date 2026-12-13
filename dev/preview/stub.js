@@ -39,6 +39,7 @@
     update: q.get("upd") ? { version: "0.18.0", notes: q.get("upd") === "long" ? "Серверы из подписок с маскировкой sudoku и header-custom теперь подключаются (после обновления нажми «Обновить подписки»). На главной кнопка «Обновления» — проверить новую версию сейчас; сам rxvpn проверяет её каждые 3 часа." : "Состояние защиты на главной, kill switch переживает падение rxvpn" } : null,
   };
   const handlers = {};
+  let beforePreview;
   const services = [
     { key: "chatgpt", name: "ChatGPT", sites: ["openai.com", "chatgpt.com"] },
     { key: "gemini", name: "Gemini", sites: ["gemini.google.com", "full:accounts.google.com"] },
@@ -78,6 +79,16 @@
       return view;
     },
     get_view: () => view,
+    preview_profile: ({profile})=>{
+      beforePreview=view.settings;
+      view.settings={...view.settings,...profile};
+      return "preview";
+    },
+    finish_profile: ({keep})=>{
+      if(!keep && beforePreview)view.settings=beforePreview;
+      beforePreview=null;
+      return view;
+    },
     save_settings: ({settings})=>{view.settings=settings;return view;},
     toggle_favorite: ({id,sub})=>{
       view.favorites ??= [];

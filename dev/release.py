@@ -67,16 +67,7 @@ def sha256(path):
 def audit_windows(features=()):
     if not shutil.which("cargo-audit"):
         die("для выпуска нужен cargo-audit")
-    # RustSec checks Cargo.lock, which also contains optional dependencies
-    # outside of the normal Windows build graph.
-    graph = run([
-        "cargo", "tree", "--locked", "--target", "x86_64-pc-windows-msvc",
-        "-p", "rxvpn", "-e", "normal,build", "--prefix", "none", *features,
-    ], capture=True)
     args = ["cargo", "audit", "--target-os", "windows", "--target-arch", "x86_64"]
-    if not any(line.startswith("crypto-bigint v0.5.5") for line in graph.splitlines()):
-        print("  RUSTSEC-2026-0387: crypto-bigint 0.5.5 отсутствует в графе сборки Windows x64")
-        args.extend(["--ignore", "RUSTSEC-2026-0387"])
     run(args)
 
 

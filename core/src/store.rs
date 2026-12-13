@@ -131,6 +131,8 @@ fn plural_days(n: i64) -> &'static str {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Store {
+    #[serde(skip)]
+    pub pending_profile: Option<PendingProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorites: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -198,6 +200,76 @@ fn random_port_pair() -> (u16, u16) {
     (d.socks_port, d.http_port)
 }
 
+/// Only these settings belong to a profile. Pending values never go to state.json.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub tun: bool,
+    pub zapret: bool,
+    pub route: crate::xray::RouteMode,
+    pub auto_priority: String,
+}
+
+impl From<&Settings> for Profile {
+    fn from(s: &Settings) -> Self {
+        Self { tun: s.tun, zapret: s.zapret, route: s.route, auto_priority: s.auto_priority.clone() }
+    }
+}
+
+impl Profile {
+    fn apply(&self, s: &mut Settings) {
+        s.tun = self.tun;
+        s.zapret = self.zapret;
+        s.route = self.route;
+        s.auto_priority.clone_from(&self.auto_priority);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingProfile {
+    token: String,
+    before: Profile,
+    next: Profile,
+}
+
+impl Store {
+    pub fn preview_profile(&mut self, next: Profile) -> Result<String, String> {
+        if self.pending_profile.is_some() {
+            return Err(trs!("Сначала заверши проверку профиля").into());
+        }
+        let before = Profile::from(&self.settings);
+        if before.tun && self.settings.kill_switch && (!next.tun || next.zapret) {
+            return Err(trs!("Этот профиль несовместим с активным kill switch").into());
+        }
+        let mut settings = self.settings.clone();
+        next.apply(&mut settings);
+        crate::validate_settings(&settings)?;
+        let token = crate::vps::plan::uuid_v4();
+        self.pending_profile = Some(PendingProfile { token: token.clone(), before, next });
+        self.settings = settings;
+        Ok(token)
+    }
+
+    pub fn finish_profile(&mut self, token: &str, keep: bool, path: &Path) -> std::io::Result<bool> {
+        if !self.pending_profile.as_ref().is_some_and(|p| p.token == token) {
+            return Ok(false);
+        }
+        let p = self.pending_profile.take().unwrap();
+        if keep && Profile::from(&self.settings) == p.next {
+            if let Err(e) = self.save(path) {
+                p.before.apply(&mut self.settings);
+                return Err(e);
+            }
+        } else {
+            p.before.apply(&mut self.settings);
+            if keep {
+                return Err(std::io::Error::other(trs!("Профиль изменился. Повтори проверку.")));
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl Store {
     pub fn load(path: &Path) -> Self {
         Self::load_ex(path).0
@@ -261,7 +333,18 @@ impl Store {
         }
     }
 
+    pub fn committed_snapshot(&self) -> Self {
+        let mut committed = self.clone();
+        if let Some(p) = committed.pending_profile.take() {
+            p.before.apply(&mut committed.settings);
+        }
+        committed
+    }
+
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.pending_profile.is_some() {
+            return self.committed_snapshot().save(path);
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -939,6 +1022,47 @@ mod tests {
         let r = s.apply_subscription(&id, "", 3);
         assert_eq!(r.added, 0);
         assert_eq!(s.servers.len(), 1);
+    }
+
+#[test]
+    fn preview_survives_neither_crash_nor_stale_confirmation() {
+        let path = std::env::temp_dir().join(crate::vps::plan::uuid_v4()).join("state.json");
+        let mut s = Store::default();
+        s.settings.encrypt_state = false;
+        let old = Profile::from(&s.settings);
+        let mut next = old.clone();
+        next.auto_priority = "speed".into();
+        let token = s.preview_profile(next.clone()).unwrap();
+        assert!(s.preview_profile(next.clone()).is_err());
+        s.settings.block_ads = true;
+        s.save(&path).unwrap();
+        assert_eq!(Profile::from(&s.committed_snapshot().settings), old);
+        let recovered = Store::load(&path);
+        assert!(recovered.settings.block_ads);
+        assert_eq!(Profile::from(&recovered.settings), old);
+        assert!(!s.finish_profile("stale", true, &path).unwrap());
+        assert!(s.finish_profile(&token, false, &path).unwrap());
+        assert_eq!(Profile::from(&s.settings), old);
+        let latest = s.preview_profile(next.clone()).unwrap();
+        assert!(!s.finish_profile(&token, false, &path).unwrap());
+        assert!(s.finish_profile(&latest, true, &path).unwrap());
+        assert_eq!(Profile::from(&Store::load(&path).settings), next);
+        let token = s.preview_profile(old).unwrap();
+        assert!(s.finish_profile(&token, true, &path.join("bad")).is_err());
+        assert_eq!(Profile::from(&s.settings), next);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn profile_cannot_disable_tun_kill_switch() {
+        let mut s = Store::default();
+        s.settings.tun = true;
+        s.settings.kill_switch = true;
+        let mut next = Profile::from(&s.settings);
+        next.tun = false;
+        assert!(s.preview_profile(next).is_err());
+        assert!(s.settings.tun && s.pending_profile.is_none());
     }
 
     #[test]

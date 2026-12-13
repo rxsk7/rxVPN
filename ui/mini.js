@@ -3,7 +3,8 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 function miniTheme() {
-  document.documentElement.dataset.theme = localStorage.getItem("rxvpn.design") || "alpine";
+  const name = localStorage.getItem("rxvpn.design");
+  document.documentElement.dataset.theme = ["aurora","light","amoled"].includes(name)?name:"alpine";
 }
 miniTheme();
 addEventListener("storage", miniTheme);
@@ -48,12 +49,13 @@ function clock(ms) {
 // GIF с лавиной — только пока подключаемся; каждый раз с первого кадра.
 let gifShown = false;
 document.addEventListener("visibilitychange",renderAvalanche);
+matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change",renderAvalanche);
 function renderAvalanche() {
   const want = !document.hidden && busy && connecting && !matchMedia("(prefers-reduced-motion: reduce)").matches;
-  $("btn-connect").classList.toggle("connecting", want);
+  document.querySelector(".m-hero").classList.toggle("connecting", want);
   if (want === gifShown) return;
   gifShown = want;
-  const img = document.querySelector("#btn-connect .k2-anim");
+  const img = document.querySelector(".m-hero .k2-anim");
   if (want) { img.removeAttribute("src"); img.src = "img/avalanche-k2.gif"; }
   else setTimeout(() => { if (!gifShown) img.removeAttribute("src"); }, 400);
 }
@@ -69,6 +71,8 @@ function render() {
   b.classList.toggle("busy", busy);
   b.setAttribute("aria-label", isOn() ? t("Отключить") : t("Подключить"));
   renderAvalanche();
+  $("m-tor").classList.toggle("hidden",!V.settings.tor_mode || V.settings.tor_mode==="off");
+  $("m-tor").textContent=t("Tor недоступен");
 
   const st = $("m-state");
   st.classList.toggle("on", on);
@@ -92,10 +96,10 @@ function render() {
   else if (V.kill_on) sub = t("Kill switch: интернет закрыт, пока VPN не вернётся");
   else if (V.proxy_blocked) sub = t("Системный прокси ждёт VPN. Переподключись или сними блокировку.");
   else if (V.paused) {
-    sub = V.pause_until ? t("VPN включится сам в {time}", { time: hhmm(V.pause_until) }) : t("VPN выключен, пока не нажмёшь на гору");
+    sub = V.pause_until ? t("VPN включится сам в {time}", { time: hhmm(V.pause_until) }) : t("VPN выключен, пока не нажмёшь кнопку");
     if (V.pause_zapret) sub += t(" · zapret работает");
   }
-  else sub = V.servers.length || V.settings.zapret ? t("Нажми на гору, чтобы подключиться") : t("Добавь сервер в большом окне");
+  else sub = V.servers.length || V.settings.zapret ? t("Нажми кнопку, чтобы подключиться") : t("Добавь сервер в большом окне");
   $("m-sub").textContent = !V.kill_on && !V.proxy_blocked && connectionError || sub;
   $("m-sub").title = connectionError;
   $("m-sub").classList.toggle("pending", busy && connecting);

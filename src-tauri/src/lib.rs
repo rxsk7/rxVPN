@@ -172,8 +172,7 @@ struct AppState {
     service_pick: Mutex<Option<service_pick::Pending>>,
     /// Идёт операция со своим сервером (установка, друзья…).
     vps_busy: AtomicBool,
-    /// Tor на Arti (живёт между перезапусками Xray: подключение к сети Tor — долгое).
-    tor: Mutex<Option<rxvpn_core::tor::Running>>,
+
     /// Белые списки: на помеченный сервер ушли сами — откуда (id выбранного до этого).
     wl_prev: Mutex<Option<String>>,
     wl_busy: AtomicBool,
@@ -389,8 +388,7 @@ struct View {
     doh: dohui::DohView,
     /// Свои сервера («Свой сервер»), без секретов.
     vps: Vec<vpsui::VpsView>,
-    /// Tor: (готов ли, строка для окна). None — Arti не работает.
-    tor: Option<(bool, String)>,
+
     /// Белые списки: на помеченный сервер ушли сами (вернёмся, когда режим кончится).
     wl_switched: bool,
     /// «Всё ли в порядке» на главной: пусто — всё ок.
@@ -621,7 +619,7 @@ fn view(st: &AppState) -> View {
     let tg = tg_view(st); // он сам берёт замок store — до нашего
     let doh = dohui::doh_view(st);
     let dns_stuck = st.doh_stuck.load(Ordering::SeqCst) && st.doh_info.lock().unwrap().is_none();
-    let tor = st.tor.lock().unwrap().as_ref().map(|r| r.status());
+
     let wl_switched = st.wl_prev.lock().unwrap().is_some();
     let core_installed = runner::xray_path(&st.paths.core).exists();
     let active = if connected { active_node(st) } else { None };
@@ -722,7 +720,7 @@ fn view(st: &AppState) -> View {
         tg,
         doh,
         vps: vpsui::views(&s),
-        tor,
+
         wl_switched,
     }
 }
@@ -1173,14 +1171,11 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
             ));
         }
     }
-    // Все порты — одним разом и мимо порта входа tor-up работающей Arti: иначе два
-    // входа Xray могли бы получить один порт.
-    let busy_up = st.tor.lock().unwrap().as_ref().map(|r| r.upstream);
-    let mut ports = free_ports(5)?;
-    ports.retain(|p| Some(*p) != busy_up);
-    let (metrics_port, probe_port, direct_port, spare_up) = (ports[0], ports[1], ports[2], ports[3]);
+    let ports = free_ports(3)?;
+    let (metrics_port, probe_port, direct_port) = (ports[0], ports[1], ports[2]);
     let direct_pass: String = rxvpn_core::vps::plan::random(16).iter().map(|b| format!("{b:02x}")).collect();
-    let tor = ensure_tor(app, st, &settings, spare_up);
+    // No Arti transport. Xray maps saved Tor routes to a blackhole.
+    let tor = None;
     std::fs::create_dir_all(&st.paths.data).map_err(|e| e.to_string())?;
 
     // Гибрид: zapret для YouTube и Discord рядом с VPN. До Xray: в TUN номер
@@ -1447,42 +1442,6 @@ fn start_core_ex(app: &AppHandle, st: &AppState, allow_tun: bool, how: HybridSta
         log(app, tr!("подключено: {} ({mode})", info.nodes[0].2));
     }
     Ok(planned)
-}
-
-/// Tor нужен — Arti работает (запустить, если нет), не нужен — остановить.
-/// Возвращает (порт SOCKS Arti, порт входа `tor-up`). Не запустилась — None:
-/// то, что шло бы через Tor, в этом запуске закрыто (Xray отправит в блок).
-fn ensure_tor(app: &AppHandle, st: &AppState, s: &Settings, spare_up: u16) -> Option<(u16, u16)> {
-    let mut t = st.tor.lock().unwrap();
-    if s.tor_mode == rxvpn_core::xray::TorMode::Off {
-        if t.take().is_some() {
-            log(app, trs!("Tor выключен"));
-        }
-        return None;
-    }
-    // Порт входа tor-up занят чужим (или поменялась изоляция) — заводим Arti заново.
-    if let Some(r) = t.as_ref() {
-        if !runner::port_free(r.upstream) || r.isolate != s.tor_isolate {
-            *t = None;
-        }
-    }
-    if t.is_none() {
-        let up = spare_up;
-        let a = app.clone();
-        let logf: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| log(&a, m));
-        match rxvpn_core::tor::start(tauri::async_runtime::handle().inner(), &st.paths.data.join("tor"), up, s.tor_isolate, logf) {
-            Ok(r) => {
-                log(app, trs!("Tor: запускаю Arti, подключаюсь к сети Tor через VPN (первый раз — до минуты)…"));
-                *t = Some(r);
-            }
-            Err(e) => {
-                log(app, tr!("{e} — сайты для Tor пока закрыты"));
-                let _ = app.emit("error-toast", tr!("{e}. Сайты для Tor пока закрыты"));
-                return None;
-            }
-        }
-    }
-    t.as_ref().map(|r| (r.port, r.upstream))
 }
 
 /// Лучшая живая замена (правила — в `net::pick_alive_by`): среди живых — по
@@ -5372,7 +5331,16 @@ async fn set_lang(app: AppHandle, st: State<'_, AppState>, lang: String) -> Res<
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, st: State<'_, AppState>, settings: Settings) -> Res<View> {
-    let old = st.store.lock().unwrap().settings.clone();
+    let old = {
+        let s = st.store.lock().unwrap();
+        if s.pending_profile.is_some() {
+            return Err(trs!("Сначала заверши проверку профиля").into());
+        }
+        s.settings.clone()
+    };
+    if settings.tor_mode != rxvpn_core::xray::TorMode::Off && settings.tor_mode != old.tor_mode {
+        return Err(trs!("Встроенный Tor недоступен в этой сборке").into());
+    }
     // «Telegram без VPN» меняется только своей кнопкой (tg_set), не общим сохранением.
     let mut settings = settings;
     if ARCH_V2 {
@@ -6253,7 +6221,7 @@ pub fn run() {
         svc_scan_stop: Mutex::new(None),
         service_pick: Mutex::new(None),
         vps_busy: AtomicBool::new(false),
-        tor: Mutex::new(None),
+
         wl_prev: Mutex::new(None),
         wl_busy: AtomicBool::new(false),
         zapret_broken: AtomicBool::new(false),
@@ -6524,6 +6492,8 @@ pub fn run() {
             delete_subscription,
             rename_subscription,
             set_server_group,
+            dashboard::preview_profile,
+            dashboard::finish_profile,
             dashboard::toggle_favorite,
             dashboard::quality_history,
             dashboard::undo_subscription,

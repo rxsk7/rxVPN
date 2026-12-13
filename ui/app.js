@@ -268,7 +268,9 @@ function render() {
   setMeta("warp-meta", nWarp ? t("серверов: {nWarp}", { nWarp }) : t("нет"), nWarp > 0);
   const torNames = { off: t("выключен"), onion: t("только .onion"), sites: t("сайты из списка"), all: t("всё через Tor") };
   const tm = V.settings.tor_mode || "off";
-  setMeta("tor-meta", tm === "off" ? t("выключен") : V.tor ? `${torNames[tm]} · ${V.tor[0] ? t("готов") : t("подключается")}` : torNames[tm], tm !== "off");
+  setMeta("tor-meta",t("Временно недоступен"),false);
+  $("tor-warning").classList.toggle("hidden",tm==="off");
+  $("tor-warning").textContent=t("Tor недоступен. При подключении блокируется трафик по правилам Tor.")+" · "+torNames[tm]+" ›";
   const wl = V.settings.wl_server && V.servers.find((x) => x.id === V.settings.wl_server && (x.sub_id || "") === (V.settings.wl_server_sub || ""));
   setMeta("wl-meta", V.wl_switched ? t("сейчас белые списки — на запасном") : wl ? `→ ${wl.name}` + (V.settings.wl_auto ? "" : t(" · вручную")) : t("сервер не выбран"), !!wl);
 
@@ -307,26 +309,92 @@ function fmtClock(ms) {
   const p2 = (n) => String(n).padStart(2, "0");
   return `${p2(Math.floor(s / 3600))}:${p2(Math.floor((s % 3600) / 60))}:${p2(s % 60)}`;
 }
-// GIF с лавиной — только пока идёт подключение (то же `busy`, что красит кнопку): при каждом
-// новом подключении — с первого кадра, после — выгружаем, чтобы не крутился зря.
-const K2_GIF = "img/avalanche-k2.gif";
 let connectStage = "";
 let connectError = "";
-let gifShown = false;
+let snowActive = false;
 let connecting = false; // нажали «Подключить» и ждём ответа (busy бывает и при отключении)
-document.addEventListener("visibilitychange",renderAvalanche);
-function renderAvalanche() {
-  const want = !document.hidden && busy && connecting && !matchMedia("(prefers-reduced-motion: reduce)").matches;
-  $("btn-connect").classList.toggle("connecting", want);
-  if (want === gifShown) return;
-  gifShown = want;
-  const img = document.querySelector("#btn-connect .k2-anim");
-  if (want) {
-    img.removeAttribute("src");
-    img.src = K2_GIF;
-  } else {
-    setTimeout(() => { if (!gifShown) img.removeAttribute("src"); }, 400); // после плавного исчезновения
+// Coordinates follow the same cover crop as the landscape photo.
+const snowLayer = document.querySelector(".landscape .k2-anim");
+const snowMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let snowFrame = 0;
+function startSnow() {
+  const ctx = snowLayer.getContext("2d");
+  if (!ctx) return;
+  const sprite = document.createElement("canvas");
+  sprite.width=sprite.height=96;
+  const puff=sprite.getContext("2d");
+  const shade=puff.createRadialGradient(44,40,1,48,48,48);
+  shade.addColorStop(0,"#fff");
+  shade.addColorStop(.4,"#e3f2ffbf");
+  shade.addColorStop(.78,"#b6d6f548");
+  shade.addColorStop(1,"#b8d8ff00");
+  puff.fillStyle=shade;
+  puff.fillRect(0,0,96,96);
+  // Bake small clumps of powder once. The repeated sprite keeps per-frame work low.
+  for(let i=0;i<650;i++){
+    const a=Math.random()*Math.PI*2;
+    const distance=Math.random()**.65*43;
+    puff.fillStyle=i%3===0?"#a8c6df37":"#f5fbff63";
+    puff.beginPath();
+    puff.arc(48+distance*Math.cos(a),48+distance*Math.sin(a),.3+Math.random()**3*3,0,Math.PI*2);
+    puff.fill();
   }
+  const grains=Array.from({length:320},()=>[Math.random(),Math.random()-.5,Math.random(),Math.random()]);
+  const start=performance.now();
+  function draw(now){
+    if (!snowActive) return;
+    const w=snowLayer.clientWidth, h=snowLayer.clientHeight;
+    const scale=Math.min(2,devicePixelRatio||1);
+    if(w>0 && h>0){
+      const dw=Math.round(w*scale),dh=Math.round(h*scale);
+      if(snowLayer.width!==dw||snowLayer.height!==dh){snowLayer.width=dw;snowLayer.height=dh;}
+      ctx.setTransform(scale,0,0,scale,0,0);
+      ctx.clearRect(0,0,w,h);
+      const time=(now-start)/1000;
+      const aurora=document.documentElement.dataset.theme==="aurora";
+      const ratio=aurora?1942/809:3;
+      const W=Math.max(w,h*ratio),H=W/ratio;
+      const left=(w-W)*(aurora ? .5 : .68),top=(h-H)*(aurora ? .42 : .28);
+      // K2 summit in the original 2172 × 724 landscape. Stay on the near face.
+      const peaks=aurora?[[.947,.462,-1],[.05,.46,1]]:[[.75,.163,-1]];
+      ctx.fillStyle="#eaf7ff";
+      for(const [offset,drift,size,seed] of grains){
+        const z=.2+size;
+        ctx.globalAlpha=(aurora ? .58 : .16)*size;
+        ctx.beginPath();
+        ctx.arc(((offset+time*z*.048)%1)*w,((drift+.5+time*z*.32)%1)*h,.4+size*1.14,0,Math.PI*2);
+        ctx.fill();
+        for(const [px,py,sign] of peaks){
+          const age=time-offset*1.12;
+          if(age<0)continue;
+          const t=(age%1.95)/1.95;
+          const fall=.18*t+.83*t*t;
+          const travel=H*fall;
+          const spread=H*(.009+fall*.52);
+          // The snow accelerates down a narrow chute, then fans out below the ridge.
+          const slope=aurora ? 1.32 : .62+.35*fall+.055*Math.sin(fall*12);
+          const branch=seed>.73 && !aurora ? Math.max(0,fall-.21)*H*.68 : 0;
+          const x=left+px*W+sign*travel*slope+branch+drift*spread+Math.sin(11*t+seed*5)*travel*.051;
+          const y=top+py*H+travel-(.5+drift)*spread*.22;
+          const r=H*(.007+.103*t)*(.28+size);
+          ctx.globalAlpha=Math.min(1,t*12)*Math.min(1,(1-t)*4)*(.14+seed*.41);
+          ctx.drawImage(sprite,x-r,y-r,2*r,2*r);
+        }
+      }
+    }
+    snowFrame=requestAnimationFrame(draw);
+  }
+  snowFrame=requestAnimationFrame(draw);
+}
+document.addEventListener("visibilitychange",renderAvalanche);
+snowMotion.addEventListener("change",renderAvalanche);
+function renderAvalanche() {
+  const want=!document.hidden && busy && connecting && !snowMotion.matches;
+  if (want===snowActive)return;
+  snowActive=want;
+  snowLayer.parentElement.classList.toggle("connecting",want);
+  cancelAnimationFrame(snowFrame);
+  if(want)startSnow();
 }
 
 function renderHero() {
@@ -361,8 +429,8 @@ function renderHero() {
     label.textContent = t("VPN упал");
     label.classList.add("busy");
   } else if (V.paused) {
-    sub = V.pause_until ? t("VPN включится сам в {time} — или нажми на гору", { time: hhmm(V.pause_until) })
-      : t("VPN выключен, пока не нажмёшь на гору");
+    sub = V.pause_until ? t("VPN включится сам в {time} — или нажми кнопку", { time: hhmm(V.pause_until) })
+      : t("VPN выключен, пока не нажмёшь кнопку");
     if (V.pause_zapret) sub += t(" · zapret работает");
   } else sub = V.servers.length || V.settings.zapret ? t("Нажми кнопку, чтобы подключиться") : "";
   const failure = !busy && !isOn() && !V.kill_on && !V.proxy_blocked && !V.paused && !V.zapret_testing && connectError;
@@ -428,7 +496,7 @@ for (const b of document.querySelectorAll("#pause-row [data-pause]")) {
     if (!v) return;
     V = v;
     render();
-    toast(minutes ? t("Пауза: VPN включится сам в {time}", { time: hhmm(V.pause_until) }) : t("VPN на паузе — включится, когда нажмёшь на гору"));
+    toast(minutes ? t("Пауза: VPN включится сам в {time}", { time: hhmm(V.pause_until) }) : t("VPN на паузе — включится, когда нажмёшь кнопку"));
   };
 }
 setInterval(() => { if (V && connSince) renderHero(); }, 1000);
@@ -2164,27 +2232,24 @@ $("form-hyb").onsubmit = async (e) => {
 };
 
 // ---------- Tor ----------
-function torRows() { $("tor-sites-row").classList.toggle("hidden", $("tor-mode").value !== "sites"); }
-$("tor-mode").onchange = torRows;
-$("btn-tor").onclick = () => {
-  $("tor-mode").value = V.settings.tor_mode || "off";
-  $("tor-sites").value = (V.settings.tor_sites || []).join("\n");
-  $("tor-isolate").checked = V.settings.tor_isolate !== false;
-  $("tor-status").textContent = V.tor ? V.tor[1] : V.connected ? "" : t("Заработает, когда подключишься к VPN.");
-  torRows();
-  $("dlg-tor").showModal();
-};
-$("btn-tor-cancel").onclick = () => $("dlg-tor").close();
-$("form-tor").onsubmit = async (e) => {
-  e.preventDefault();
-  const settings = { ...V.settings, tor_mode: $("tor-mode").value, tor_sites: lines($("tor-sites").value), tor_isolate: $("tor-isolate").checked };
-  try {
-    V = await call("save_settings", { settings });
-    $("dlg-tor").close();
-    render();
-    toast(V.connected ? t("Сохранено, переподключился") : t("Сохранено"));
-  } catch {}
-};
+function explainTor(){
+  const d=dashPanel(t("Встроенный Tor недоступен в этой сборке"));
+  const mode=V.settings.tor_mode||"off";
+  if(mode==="off"){
+    d.append(el("p","",t("Tor временно отключён из-за зависимости RSA. Настройки сайтов сохранены.")));
+    return;
+  }
+  d.append(el("p","",t("При работающем VPN трафик по старым правилам Tor блокируется. Если снять правила, к этим сайтам применится обычная маршрутизация.")));
+  if(mode==="sites")for(const site of V.settings.tor_sites||[])d.append(el("p","",site));
+  dashAction(d,t("Сохранить блокировку"),()=>{});
+  dashAction(d,t("Отключить правила Tor"),()=>{
+    const confirm=dashPanel(t("Перейти на обычную маршрутизацию?"));
+    dashAction(confirm,t("Отмена"),()=>{});
+    dashAction(confirm,t("Отключить правила Tor"),()=>saveSettingsPatch({tor_mode:"off"},t("Сохранено")));
+  });
+}
+$("btn-tor").onclick=explainTor;
+$("tor-warning").onclick=explainTor;
 
 // ---------- белые списки ----------
 $("btn-wl").onclick = () => {
@@ -3448,6 +3513,7 @@ $("dlg-apps-traffic").addEventListener("close", () => {
 });
 
 function design(name) {
+  if(!["alpine","aurora","light","amoled"].includes(name))name="alpine";
   document.documentElement.dataset.theme = name;
   $("appearance").lastElementChild.textContent = name[0].toUpperCase()+name.slice(1);
   document.documentElement.classList.toggle("compact", name !== "aurora" && load("compact")==="yes");
@@ -3472,7 +3538,7 @@ function dashAction(d,label,fn,root=d) {
 }
 $("appearance").onclick=()=>{
   const d=dashPanel(t("Оформление"));
-  for (const [k,v] of Object.entries({alpine:"Alpine",aurora:"Aurora",obsidian:"Obsidian",light:t("Светлая"),amoled:"AMOLED"}))
+  for (const [k,v] of Object.entries({alpine:"Alpine",aurora:"Aurora",light:t("Светлая"),amoled:"AMOLED"}))
     dashAction(d,(document.documentElement.dataset.theme===k?"✓  ":"")+v,()=>{store("design",k);design(k);});
   dashAction(d,(load("compact")==="yes"?"✓  ":"")+t("Только значки в боковом меню"),()=>{
     store("compact",load("compact")==="yes"?"no":"yes");
@@ -3601,46 +3667,44 @@ async function previewProfile(before,next){
   const status=el("p","",t("Применяю настройки…"));
   d.replaceChildren(status);
   d.oncancel=e=>e.preventDefault();
-  let timer;
+  let timer,token,finished=false;
   adminKind=next.tun?"tun":"zapret";
   setBusy(true);
   try{
-    V=await call("save_settings",{settings:{...V.settings,...next}});
+    token=await call("preview_profile",{profile:profileData(next)});
+    await refresh();
   }catch{
     d.close();
-    try { await refresh(); } finally { await rollback(); }
+    await refresh();
     return;
-  }
-  finally{setBusy(false);}
+  }finally{setBusy(false);}
   const end=Date.now()+20000;
-  const tick=()=>{
-    const n=Math.ceil((end-Date.now())/1000);
-    status.textContent=t("Оставить профиль? Автовозврат через {n} с, пока клиент запущен.",{n});
-    if(n<=0)rollback();
-  };
-  async function rollback(){
+  async function finish(keep){
+    if(finished)return;
+    finished=true;
     clearInterval(timer);
-    d.replaceChildren(el("p","",t("Возвращаю настройки…")));
+    d.replaceChildren(el("p","",keep?t("Применяю настройки…"):t("Возвращаю настройки…")));
     setBusy(true);
-    try{
-      const latest=await invoke("get_view");
-      if(JSON.stringify(profileData(latest.settings))===JSON.stringify(profileData(next)))
-        V=await call("save_settings",{settings:{...latest.settings,...before}});
-      else V=latest;
-    }catch{toast(t("Проверь настройки. Не удалось вернуть профиль."),true);await refresh();}
+    try{V=await call("finish_profile",{token,keep});}
+    catch{await refresh();}
     finally{setBusy(false);d.close();}
   }
+  const tick=()=>{
+    const n=Math.ceil((end-Date.now())/1000);
+    if(n<=0)return finish(false);
+    status.textContent=t("Оставить профиль? Автовозврат через {n} с",{n});
+  };
   timer=setInterval(tick,250);
-  dashAction(d,t("Оставить"),()=>clearInterval(timer));
+  const keep=el("button","",t("Оставить"));
+  keep.onclick=()=>finish(true);
   const undo=el("button","",t("Вернуть сейчас"));
-  undo.onclick=rollback;
-  d.append(undo);
+  undo.onclick=()=>finish(false);
+  d.append(keep,undo);
   tick();
 }
-$("profiles").onclick=()=>profiles();
-listen("profile-select",e=>profiles(e.payload));
+
 function dashboardRender(ss) {
-  $("connect-caption").textContent=busy?t("Подождите…"):$("btn-connect").getAttribute("aria-label");
+  $("connect-caption").textContent=$("btn-connect").getAttribute("aria-label");
   for(const b of document.querySelectorAll(".side button")){
     b.title=b.querySelector("span")?.textContent||b.title;
     b.setAttribute("aria-label",b.title);
