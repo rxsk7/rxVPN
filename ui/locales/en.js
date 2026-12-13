@@ -1,6 +1,7 @@
 // Перевод окна. Ключ — русский текст из ui/index.html и t()/tk() в ui/*.js.
 // Проверка и заготовки: python3 scripts/i18n_ui.py [--add]
 window.RX_EN = {
+ "Исправлены кнопка «Профили» и выбор профиля из трея": "Fixed the Profiles button and profile selection from the tray",
  "Проверяю выход…": "Checking exit…",
  "Выход не определён": "Exit unavailable",
  "Страна и IP": "Country and IP",

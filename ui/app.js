@@ -3545,6 +3545,9 @@ function routeLookup(){
 function profileData(s) {
   return {tun:!!s.tun,zapret:!!s.zapret,route:s.route,auto_priority:s.auto_priority||"auto"};
 }
+$("profiles").onclick = () => profiles();
+listen("profile-select", ({ payload }) => profiles(payload));
+
 function profiles(key){
   if(!V||busy||document.querySelector("dialog[open]"))return;
   const presets={

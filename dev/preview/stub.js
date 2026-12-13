@@ -129,6 +129,68 @@
       listen: async (name, cb) => { (handlers[name] ||= []).push(cb); return () => {}; },
     },
   };
+  // Regression test: run serve.py and open /?test=profiles (default Russian UI).
+  // Exercise the same controls and Tauri events as users, never call profiles() directly.
+  if (q.get("test") === "profiles") addEventListener("load", async () => {
+    const dialog = () => document.querySelector("dialog[open]");
+    const button = text => [...dialog().querySelectorAll("button")].find(b => b.textContent.startsWith(text));
+    const check = (ok, step) => { if (!ok) throw Error(step); };
+    const wait = async (fn, step, timeout = 2000) => {
+      const end = Date.now() + timeout;
+      while (!fn()) {
+        check(Date.now() < end, step);
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    };
+    const choose = async (keep) => {
+      const label = keep ? "Оставить" : "Вернуть сейчас";
+      await wait(() => dialog() && button(label), label);
+      button(label).click();
+      await wait(() => !dialog(), "close");
+    };
+    const tray = key => {
+      check(handlers["profile-select"]?.length === 1, "tray listener");
+      handlers["profile-select"][0]({payload:key});
+    };
+    try {
+      await wait(() => document.getElementById("profiles").onclick && document.getElementById("connect-caption").textContent, "startup");
+      document.getElementById("profiles").click();
+      check(dialog() && button("Игры"), "sidebar");
+      button("Игры").click();
+      await choose(true);
+      check(view.settings.tun && view.settings.auto_priority === "latency", "keep games");
+      tray("video");
+      await wait(() => dialog() && button("Оставить"), "tray preview");
+      check(!view.settings.tun && view.settings.auto_priority === "speed", "video");
+      await choose(false);
+      check(view.settings.auto_priority === "latency", "undo");
+      dispatchEvent(new KeyboardEvent("keydown", {ctrlKey:true, key:"k", code:"KeyK"}));
+      button("Профили").click();
+      check(button("Работа"), "Ctrl+K");
+      button("Работа").click();
+      await wait(() => dialog() && button("Оставить"), "preview work");
+      await wait(() => !dialog(), "timeout", 23000);
+      check(view.settings.auto_priority === "latency", "rollback");
+      document.querySelector('[data-go="home:profiles"]').click();
+      button("Запомнить текущий режим").click();
+      for (const [key, tun, route, priority] of [
+        ["global", true, "global", "auto"],
+        ["work", false, "bypassru", "auto"],
+        ["games", true, "bypassru", "latency"],
+        ["video", false, "global", "speed"],
+        ["custom", true, "bypassru", "latency"],
+      ]) {
+        tray(key);
+        await choose(true);
+        const s = view.settings;
+        check(s.tun === tun && s.route === route && s.auto_priority === priority, key);
+      }
+      document.body.textContent = "PASS: sidebar / keep / tray / undo / Ctrl+K / 20s rollback / custom / all tray presets";
+    } catch (e) {
+      dialog()?.close();
+      document.body.textContent = "FAIL: " + e.message;
+    }
+  });
   // Живой график скорости для состояния «on».
   if (on) {
     let t = 0;
